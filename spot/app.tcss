@@ -1,0 +1,311 @@
+/* spot - dark theme with Spotify green accent */
+
+Screen {
+    background: #0a0f14;
+    color: #e6edf3;
+}
+
+/* Top bar --------------------------------------------------------------- */
+#topbar {
+    height: 3;
+    padding: 0 1;
+    background: #0f151c;
+    border-bottom: solid #1e2833;
+}
+
+#brand {
+    width: 10;
+    height: 3;
+    content-align: left middle;
+}
+
+#search {
+    width: 1fr;
+    height: 3;
+    margin: 0 2 0 1;
+    padding: 0 1;
+    border: tall #24303c;
+    background: #121a22;
+    color: #f2f5f7;
+}
+
+#search:focus {
+    border: tall #1db954;
+    background: #141f25;
+}
+
+#conn {
+    width: 24;
+    height: 3;
+    content-align: right middle;
+}
+
+/* Main panels ------------------------------------------------------------ */
+#body {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+.panel {
+    height: 1fr;
+    background: #10161d;
+    border: round #22303c;
+    padding: 0 1;
+}
+
+#sidebar {
+    width: 34;
+    margin-right: 1;
+}
+
+#sidebar.compact {
+    width: 24;
+}
+
+#results-panel {
+    width: 1fr;
+    margin-right: 1;
+}
+
+#queue-panel {
+    width: 36;
+}
+
+.panel-title {
+    height: 1;
+    margin-top: 1;
+    padding: 0 1;
+    color: #7f8c99;
+    text-style: bold;
+}
+
+#view-head {
+    height: auto;
+    padding: 1 1 0 1;
+}
+
+#view-titles {
+    width: 1fr;
+    height: auto;
+}
+
+#view-title {
+    height: 1;
+    width: 1fr;
+    text-style: bold;
+    color: #ffffff;
+}
+
+#view-subtitle {
+    height: 1;
+    color: #8b98a5;
+}
+
+#like-badge {
+    width: auto;
+    height: 1;
+    min-width: 10;
+    padding: 0 1;
+    content-align: right middle;
+    color: #1ed760;
+}
+
+.hint {
+    height: auto;
+    padding: 1 2;
+    color: #7f8c99;
+    text-style: italic;
+}
+
+/* Option lists ----------------------------------------------------------- */
+OptionList {
+    height: 1fr;
+    background: transparent;
+    border: none;
+    padding: 0;
+    scrollbar-size-vertical: 1;
+    scrollbar-background: #10161d;
+    scrollbar-color: #2b3947;
+    scrollbar-color-hover: #1db954;
+    scrollbar-color-active: #1ed760;
+}
+
+OptionList > .option-list--option {
+    background: transparent;
+    color: #e6edf3;
+    padding: 0 1;
+}
+
+OptionList > .option-list--option-hover {
+    background: #17212a;
+}
+
+OptionList > .option-list--option-highlighted {
+    background: #18222c;
+    color: #ffffff;
+}
+
+OptionList:focus > .option-list--option-highlighted {
+    background: #1b3a2b;
+    color: #ffffff;
+    text-style: bold;
+}
+
+/* Status line ------------------------------------------------------------ */
+#status {
+    height: 1;
+    padding: 0 2;
+    background: #0a0f14;
+    color: #9aa7b4;
+}
+
+/* Player bar ------------------------------------------------------------- */
+#player {
+    height: 8;
+    margin: 0 1 1 1;
+    padding: 0 1;
+    background: #111920;
+    border: round #22303c;
+}
+
+#player-top {
+    height: 2;
+}
+
+#np-info {
+    width: 1fr;
+    height: 2;
+}
+
+#np-title {
+    height: 1;
+    text-style: bold;
+    color: #ffffff;
+}
+
+#np-artist {
+    height: 1;
+    color: #8b98a5;
+}
+
+#np-flags {
+    width: auto;
+    height: 2;
+    content-align: right middle;
+    color: #8b98a5;
+}
+
+#seek-row {
+    height: 1;
+}
+
+.time {
+    width: 6;
+    height: 1;
+    content-align: center middle;
+    color: #9aa7b4;
+}
+
+#seekbar {
+    width: 1fr;
+    height: 1;
+    margin: 0 1;
+}
+
+#volbar {
+    width: 16;
+    height: 1;
+    margin: 0 1;
+}
+
+#controls-row {
+    height: 3;
+    align: center middle;
+}
+
+.ctl {
+    width: 5;
+    height: 1;
+    content-align: center middle;
+    color: #cfd8e3;
+    background: transparent;
+    text-style: bold;
+}
+
+.ctl:hover {
+    background: #1c2732;
+    color: #ffffff;
+}
+
+.ctl.primary {
+    width: 7;
+    color: #0a0f14;
+    background: #1db954;
+}
+
+.ctl.primary:hover {
+    background: #1ed760;
+}
+
+.ctl.small {
+    width: 3;
+    color: #9aa7b4;
+}
+
+.ctl.-active {
+    color: #1ed760;
+}
+
+.ctl.-disabled {
+    color: #46525e;
+}
+
+.ctl.primary.-disabled {
+    background: #24303a;
+    color: #5a6672;
+}
+
+.sep {
+    width: 2;
+    height: 1;
+    content-align: center middle;
+    color: #2c3945;
+}
+
+#vol-label {
+    width: 7;
+    content-align: center middle;
+    color: #9aa7b4;
+}
+
+/* Help modal ------------------------------------------------------------- */
+HelpScreen {
+    align: center middle;
+    background: #05090d;
+}
+
+#help-panel {
+    width: 66;
+    height: auto;
+    max-height: 90%;
+    padding: 1 2;
+    background: #111920;
+    border: round #1db954;
+}
+
+#help-title {
+    height: 1;
+    margin-bottom: 1;
+    color: #1ed760;
+    text-style: bold;
+}
+
+#help-body {
+    height: auto;
+}
+
+#help-foot {
+    height: 1;
+    margin-top: 1;
+    color: #7f8c99;
+}
