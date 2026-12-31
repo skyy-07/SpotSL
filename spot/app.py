@@ -16,7 +16,7 @@ from rich.text import Text
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
@@ -25,8 +25,18 @@ from .cover import (
     COVER_COLS,
     COVER_ROWS,
     CoverArt,
+    cover_protocol,
+    fetch_cover_bytes,
+    load_cover_braille,
     load_cover_pixels,
     mix_hex,
+)
+from .lyrics import LyricsResult, active_line_index, fetch_lyrics
+from .sixel import (
+    detect_sixel_support,
+    encode_sixel,
+    is_sixel_enabled,
+    set_sixel_enabled,
 )
 from .models import ActionResult, LibraryItem, PlayerState, QueueState, Track, ViewState
 from .parse import clamp
@@ -70,6 +80,8 @@ HELP_ITEMS = [
     ("n / b", "Next / previous track"),
     ("/", "Focus the search box"),
     ("Enter", "Play the highlighted track, or open a playlist / artist"),
+    ("c", "Open / close the large Now Playing cover view (or click the cover)"),
+    ("y", "Open / close synced lyrics for the current track"),
     ("↑ / ↓", "Move through the highlighted list"),
     ("← / →", "Seek back / forward 5 seconds"),
     ("l", "Like / unlike the current track"),
@@ -107,6 +119,548 @@ class HelpScreen(ModalScreen[None]):
         self.dismiss()
 
 
+def _load_cover_result(
+    url: str, cols: int, rows: int
+) -> tuple[list[list[tuple[int, int, int]]], str | None]:
+    """Fetch cover pixels and, when Sixel is enabled, encode the Sixel overlay."""
+    pixels = load_cover_pixels(url, cols, rows)
+    sixel: str | None = None
+    if is_sixel_enabled():
+        try:
+            sixel = encode_sixel(fetch_cover_bytes(url), cols, rows)
+        except Exception:
+            sixel = None
+    return pixels, sixel
+
+
+def now_playing_geometry(width: int, height: int) -> tuple[int, int]:
+    """Cover grid (columns, rows) for the full Now Playing screen.
+
+    Half-block cells are about twice as tall as wide, so ``cols = 2 * rows``
+    keeps the artwork square.  The grid shrinks to leave room for the frame,
+    title, artist, progress bar and hint.
+    """
+    max_cols = max(16, width - 14)
+    max_rows = max(6, height - 15)
+    rows = max(6, min(24, max_rows, max_cols // 2))
+    return rows * 2, rows
+
+
+class NowPlayingScreen(ModalScreen[None]):
+    """Large cover-art view with the animated outline and track details."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+        Binding("c", "close", "Close", show=False),
+        Binding("y", "lyrics", "Lyrics", show=False),
+        Binding("q", "close", "Close", show=False),
+        Binding("question_mark", "close", "Close", show=False),
+        Binding("space", "play_pause", "Play/Pause", show=False),
+        Binding("n", "next_track", "Next", show=False),
+        Binding("b", "previous_track", "Prev", show=False),
+        Binding("l", "like", "Like", show=False),
+        Binding("s", "shuffle", "Shuffle", show=False),
+        Binding("r", "repeat", "Repeat", show=False),
+        Binding("m", "mute", "Mute", show=False),
+        Binding("left", "seek_back", "Seek -5s", show=False),
+        Binding("right", "seek_forward", "Seek +5s", show=False),
+    ]
+
+    def __init__(self, state: PlayerState, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.state = state
+        self._cover_url = ""
+        self._cover_task: asyncio.Task[Any] | None = None
+        self._cover_seq = 0
+        self._geometry: tuple[int, int] = (0, 0)
+        self._stopping = False
+        self._last_track_key: tuple[str, str, str] = ("", "", "")
+        self._last_playing = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="np-panel"):
+            yield Static(_panel_label("NOW PLAYING"), id="np-label")
+            with Horizontal(id="np-cover-row"):
+                yield CoverArt(COVER_COLS, COVER_ROWS, id="np-cover")
+            yield Static("", id="np-title-large")
+            yield Static("", id="np-artist-large")
+            yield Static("", id="np-progress")
+            yield Static("", id="np-status-large")
+            yield Static(
+                "space play/pause · n/b skip · ←/→ seek · y lyrics · c or Esc close",
+                id="np-hint",
+            )
+
+    def on_mount(self) -> None:
+        self._apply_geometry()
+        self.apply_state(self.state)
+
+    def on_resize(self, event: events.Resize) -> None:
+        if self.is_mounted:
+            self._apply_geometry(event.size.width, event.size.height)
+            try:
+                self.query_one("#np-cover", CoverArt).schedule_overlay_redraw()
+            except Exception:
+                pass
+
+    async def on_unmount(self) -> None:
+        self._stopping = True
+        if self._cover_task is not None and not self._cover_task.done():
+            self._cover_task.cancel()
+
+    def _apply_geometry(
+        self, width: int | None = None, height: int | None = None
+    ) -> None:
+        if width is None or height is None:
+            size = self.app.size
+            width, height = size.width, size.height
+        geometry = now_playing_geometry(width, height)
+        panel_width = max(44, min(width - 2, geometry[0] + 10))
+        try:
+            self.query_one("#np-panel").styles.width = panel_width
+        except Exception:
+            pass
+        if geometry == self._geometry:
+            self._paint_progress()
+            return
+        self._geometry = geometry
+        try:
+            cover = self.query_one("#np-cover", CoverArt)
+            cover.set_geometry(*geometry)
+        except Exception:
+            pass
+        if self._cover_url:
+            self._load_cover(self._cover_url)
+
+    # -- close / delegated playback keys --------------------------------------
+    def action_close(self) -> None:
+        self.dismiss()
+
+    def _delegate(self, name: str) -> None:
+        handler = getattr(self.app, f"action_{name}", None)
+        if callable(handler):
+            handler()
+
+    def action_play_pause(self) -> None:
+        self._delegate("play_pause")
+
+    def action_next_track(self) -> None:
+        self._delegate("next_track")
+
+    def action_previous_track(self) -> None:
+        self._delegate("previous_track")
+
+    def action_like(self) -> None:
+        self._delegate("like")
+
+    def action_shuffle(self) -> None:
+        self._delegate("shuffle")
+
+    def action_repeat(self) -> None:
+        self._delegate("repeat")
+
+    def action_mute(self) -> None:
+        self._delegate("mute")
+
+    def action_seek_back(self) -> None:
+        self._delegate("seek_back")
+
+    def action_seek_forward(self) -> None:
+        self._delegate("seek_forward")
+
+    def action_lyrics(self) -> None:
+        self.dismiss()
+        self._delegate("lyrics")
+
+    # -- live state ------------------------------------------------------------
+    def apply_state(self, state: PlayerState) -> None:
+        self.state = state
+        try:
+            self.query_one("#np-title-large", Static).update(
+                Text(
+                    state.title or "Nothing playing",
+                    style=f"bold {TEXT if state.title else MUTED}",
+                )
+            )
+            self.query_one("#np-artist-large", Static).update(
+                Text(
+                    state.artist or (state.error if not state.logged_in else ""),
+                    style=MUTED,
+                )
+            )
+            if not state.logged_in:
+                status = state.error or "Waiting for Spotify login in the Brave window…"
+                status_style = WARN
+            elif not state.has_track:
+                status = "Nothing playing yet - press / to search in the main view."
+                status_style = MUTED
+            else:
+                play_state = "▶ Playing" if state.playing else "⏸ Paused"
+                status = f"{play_state}  ·  {state.position_text} / {state.duration_text}"
+                flags: list[str] = []
+                if state.liked:
+                    flags.append("♥ Liked")
+                if state.shuffle_on:
+                    flags.append(
+                        {
+                            "off": "Shuffle off",
+                            "on": "Shuffle on",
+                            "smart": "Smart shuffle",
+                        }.get(state.shuffle_mode, "Shuffle off")
+                    )
+                if state.repeat_mode != "off":
+                    flags.append(
+                        {
+                            "off": "Repeat off",
+                            "all": "Repeat all",
+                            "one": "Repeat one",
+                        }.get(state.repeat_mode, "Repeat off")
+                    )
+                if state.muted:
+                    flags.append("Muted")
+                if flags:
+                    status += "  ·  " + "  ·  ".join(flags)
+                status_style = GREEN_BRIGHT if state.playing else MUTED
+            self.query_one("#np-status-large", Static).update(
+                Text(status, style=status_style)
+            )
+            self._paint_progress()
+            cover = self.query_one("#np-cover", CoverArt)
+            cover.set_track(state.title, state.artist)
+            cover.set_playing(state.playing, state.has_track)
+            key = (state.title, state.artist, state.cover)
+            if state.has_track and key != self._last_track_key:
+                cover.kick(1.0)
+            elif state.has_track and state.playing != self._last_playing:
+                cover.kick(0.55)
+            self._last_track_key = key
+            self._last_playing = state.playing
+        except Exception:
+            pass
+        if state.cover != self._cover_url:
+            self._cover_url = state.cover
+            self._load_cover(state.cover)
+
+    def _paint_progress(self) -> None:
+        try:
+            bar = self.query_one("#np-progress", Static)
+        except Exception:
+            return
+        state = self.state
+        width = bar.size.width or 40
+        if width <= 1:
+            width = 40
+        ratio = 0.0
+        if state.has_track and state.duration_ms > 0:
+            ratio = clamp(state.position_ms / state.duration_ms)
+        knob = int(round(ratio * (width - 1)))
+        text = Text(no_wrap=True, overflow="crop")
+        for i in range(width):
+            if i < knob:
+                t = i / max(1, knob - 1) if knob > 1 else 0.0
+                text.append("━", style=mix_hex("#149c47", GREEN_BRIGHT, t))
+            elif i == knob:
+                if state.has_track and state.playing:
+                    text.append(
+                        "●",
+                        style=f"bold {mix_hex(GREEN_BRIGHT, '#ffffff', 0.35)}",
+                    )
+                else:
+                    text.append("●", style=MUTED)
+            else:
+                text.append("─", style=BAR_BG)
+        bar.update(text)
+
+    def _load_cover(self, url: str) -> None:
+        self._cover_seq += 1
+        token = self._cover_seq
+        old = self._cover_task
+        if old is not None and not old.done():
+            old.cancel()
+        try:
+            cover = self.query_one("#np-cover", CoverArt)
+        except Exception:
+            return
+        if cover_protocol() == "outline":
+            if not url:
+                cover.set_braille_grid(None)
+                return
+            cols, rows = cover.cols, cover.rows
+
+            async def braille_worker() -> None:
+                try:
+                    grid = await asyncio.to_thread(load_cover_braille, url, cols, rows)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.log.debug(f"cover braille unavailable: {exc!r}")
+                    if token == self._cover_seq and not self._stopping:
+                        try:
+                            cover.set_braille_grid(None)
+                        except Exception:
+                            pass
+                    return
+                if token != self._cover_seq or self._stopping:
+                    return
+                try:
+                    cover.set_braille_grid(grid)
+                except Exception:
+                    pass
+
+            self._cover_task = asyncio.create_task(braille_worker())
+            return
+        if not url:
+            cover.set_pixels(None)
+            return
+        cols, rows = cover.cols, cover.rows
+
+        async def worker() -> None:
+            try:
+                pixels, sixel = await asyncio.to_thread(
+                    _load_cover_result, url, cols, rows
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.log.debug(f"cover art unavailable: {exc!r}")
+                if token == self._cover_seq and not self._stopping:
+                    try:
+                        cover.set_pixels(None)
+                    except Exception:
+                        pass
+                return
+            if token != self._cover_seq or self._stopping:
+                return
+            try:
+                cover.set_pixels(pixels, sixel=sixel)
+            except Exception:
+                pass
+
+        self._cover_task = asyncio.create_task(worker())
+
+
+class LyricsScreen(ModalScreen[None]):
+    """Scrollable synced / plain lyrics modal powered by LRCLIB."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close", show=False),
+        Binding("y", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+        Binding("question_mark", "close", "Close", show=False),
+        Binding("space", "play_pause", "Play/Pause", show=False),
+        Binding("n", "next_track", "Next", show=False),
+        Binding("b", "previous_track", "Prev", show=False),
+        Binding("left", "seek_back", "Seek -5s", show=False),
+        Binding("right", "seek_forward", "Seek +5s", show=False),
+        Binding("up,k", "scroll_up", "Scroll up", show=False),
+        Binding("down,j", "scroll_down", "Scroll down", show=False),
+    ]
+
+    def __init__(self, state: PlayerState, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.state = state
+        self._track_key: tuple[str, str] = ("", "")
+        self._lyrics: LyricsResult | None = None
+        self._active_index = -1
+        self._fetch_task: asyncio.Task[Any] | None = None
+        self._fetch_seq = 0
+        self._stopping = False
+        self._line_widgets: list[Static] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="lyrics-panel"):
+            with Horizontal(id="lyrics-head"):
+                yield Static(_panel_label("LYRICS"), id="lyrics-label")
+                yield Static("", id="lyrics-badge")
+            yield Static("", id="lyrics-title")
+            yield Static("", id="lyrics-artist")
+            with VerticalScroll(id="lyrics-scroll"):
+                yield Static("", id="lyrics-message")
+            yield Static(
+                "↑/↓ scroll · space play/pause · n/b skip · ←/→ seek · y or Esc close",
+                id="lyrics-hint",
+            )
+
+    def on_mount(self) -> None:
+        self.apply_state(self.state)
+
+    async def on_unmount(self) -> None:
+        self._stopping = True
+        if self._fetch_task is not None and not self._fetch_task.done():
+            self._fetch_task.cancel()
+        self._lyrics = None
+        self._line_widgets = []
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+    def _delegate(self, name: str) -> None:
+        handler = getattr(self.app, f"action_{name}", None)
+        if callable(handler):
+            handler()
+
+    def action_play_pause(self) -> None:
+        self._delegate("play_pause")
+
+    def action_next_track(self) -> None:
+        self._delegate("next_track")
+
+    def action_previous_track(self) -> None:
+        self._delegate("previous_track")
+
+    def action_seek_back(self) -> None:
+        self._delegate("seek_back")
+
+    def action_seek_forward(self) -> None:
+        self._delegate("seek_forward")
+
+    def action_scroll_up(self) -> None:
+        try:
+            self.query_one("#lyrics-scroll", VerticalScroll).scroll_relative(y=-3, animate=False)
+        except Exception:
+            pass
+
+    def action_scroll_down(self) -> None:
+        try:
+            self.query_one("#lyrics-scroll", VerticalScroll).scroll_relative(y=3, animate=False)
+        except Exception:
+            pass
+
+    def apply_state(self, state: PlayerState) -> None:
+        self.state = state
+        try:
+            self.query_one("#lyrics-title", Static).update(
+                Text(
+                    state.title or "Nothing playing",
+                    style=f"bold {TEXT if state.title else MUTED}",
+                )
+            )
+            self.query_one("#lyrics-artist", Static).update(
+                Text(state.artist or "", style=MUTED)
+            )
+        except Exception:
+            pass
+        key = (state.title, state.artist) if state.has_track else ("", "")
+        if key != self._track_key:
+            self._track_key = key
+            self._lyrics = None
+            self._active_index = -1
+            self._load_lyrics(state.title, state.artist, state.duration_ms)
+        else:
+            self.update_position(state.position_ms)
+
+    def update_position(self, position_ms: int) -> None:
+        if self._lyrics is None or not self._lyrics.synced:
+            return
+        idx = active_line_index(self._lyrics.lines, position_ms)
+        if idx == self._active_index:
+            return
+        prev = self._active_index
+        self._active_index = idx
+        self._style_line(prev)
+        self._style_line(idx)
+        if 0 <= idx < len(self._line_widgets):
+            try:
+                self._line_widgets[idx].scroll_visible(animate=False, top=False)
+            except Exception:
+                pass
+
+    def _style_line(self, idx: int) -> None:
+        if self._lyrics is None or not (0 <= idx < len(self._line_widgets)):
+            return
+        line = self._lyrics.lines[idx]
+        widget = self._line_widgets[idx]
+        if not self._lyrics.synced:
+            widget.update(Text(line.text or " ", style=TEXT))
+            return
+        if idx == self._active_index:
+            widget.update(Text(f"▸ {line.text}", style=f"bold {GREEN_BRIGHT}"))
+        elif self._active_index >= 0 and idx < self._active_index:
+            widget.update(Text(f"  {line.text}", style="#5e6b78"))
+        else:
+            widget.update(Text(f"  {line.text}", style="#cfd8e3"))
+
+    def _set_badge(self, label: str, style: str) -> None:
+        try:
+            self.query_one("#lyrics-badge", Static).update(Text(label, style=style))
+        except Exception:
+            pass
+
+    def _show_message(self, message: str, style: str = MUTED) -> None:
+        try:
+            scroll = self.query_one("#lyrics-scroll", VerticalScroll)
+            for widget in self._line_widgets:
+                widget.remove()
+            self._line_widgets = []
+            msg = self.query_one("#lyrics-message", Static)
+            msg.display = True
+            msg.update(Text(message, style=style))
+            scroll.scroll_home(animate=False)
+        except Exception:
+            pass
+
+    def _render_lyrics(self, result: LyricsResult) -> None:
+        try:
+            scroll = self.query_one("#lyrics-scroll", VerticalScroll)
+            msg = self.query_one("#lyrics-message", Static)
+            msg.display = False
+            for widget in self._line_widgets:
+                widget.remove()
+            self._line_widgets = []
+            self._active_index = -1
+            if result.synced:
+                self._set_badge("● SYNCED", f"bold {GREEN_BRIGHT}")
+            else:
+                self._set_badge("PLAIN", MUTED)
+            new_widgets = [Static("", classes="lyric-line") for _ in result.lines]
+            scroll.mount(*new_widgets)
+            self._line_widgets = new_widgets
+            for idx in range(len(result.lines)):
+                self._style_line(idx)
+            scroll.scroll_home(animate=False)
+            self.update_position(self.state.position_ms)
+        except Exception:
+            pass
+
+    def _load_lyrics(self, title: str, artist: str, duration_ms: int) -> None:
+        self._fetch_seq += 1
+        token = self._fetch_seq
+        old = self._fetch_task
+        if old is not None and not old.done():
+            old.cancel()
+        if not title:
+            self._set_badge("", MUTED)
+            self._show_message("No track is currently playing.")
+            return
+        self._set_badge("LOADING", WARN)
+        self._show_message(f'Fetching lyrics for "{title}"…')
+
+        async def worker() -> None:
+            try:
+                result = await asyncio.to_thread(
+                    fetch_lyrics, title, artist, duration_ms=duration_ms
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if token != self._fetch_seq or self._stopping:
+                    return
+                self._set_badge("UNAVAILABLE", WARN)
+                self._show_message(f"Could not fetch lyrics: {exc}", WARN)
+                return
+            if token != self._fetch_seq or self._stopping:
+                return
+            if result is None:
+                self._set_badge("NOT FOUND", MUTED)
+                by = f" by {artist}" if artist else ""
+                self._show_message(f'No lyrics found for "{title}"{by}.')
+                return
+            self._lyrics = result
+            self._render_lyrics(result)
+
+        self._fetch_task = asyncio.create_task(worker())
+
+
 class SpotApp(App[None]):
     """Terminal Spotify controller."""
 
@@ -127,6 +681,8 @@ class SpotApp(App[None]):
         Binding("minus", "volume_down", "Vol-", show=False),
         Binding("left", "seek_back", "Seek -5s", show=False),
         Binding("right", "seek_forward", "Seek +5s", show=False),
+        Binding("c", "cover", "Cover", show=True),
+        Binding("y", "lyrics", "Lyrics", show=True),
         Binding("question_mark", "help", "Help", show=True),
         Binding("q", "quit_app", "Quit", show=True),
         Binding("escape", "escape", "Back", show=False),
@@ -170,6 +726,9 @@ class SpotApp(App[None]):
         self._cover_url = ""
         self._cover_task: asyncio.Task[Any] | None = None
         self._cover_seq = 0
+        self._cover_geom: tuple[int, int] = (0, 0)
+        self._np_screen: NowPlayingScreen | None = None
+        self._lyrics_screen: LyricsScreen | None = None
         self._anim_timer: Any | None = None
         self._view_loading = False
         self._empty_base_text = ""
@@ -251,7 +810,7 @@ class SpotApp(App[None]):
         self._set_status("Connecting to Brave...", "info")
         self._show_view(self.view)
         self.query_one("#results", OptionList).focus()
-        self._apply_responsive(self.size.width)
+        self._apply_responsive(self.size.width, self.size.height)
         self._render_bars(snap=True)
         self._anim_timer = self.set_interval(ANIM_INTERVAL, self._anim_tick)
         self._spawn(self._bootstrap())
@@ -542,6 +1101,7 @@ class SpotApp(App[None]):
         # Cover art + outline animation ------------------------------------------
         try:
             cover = self.query_one("#cover", CoverArt)
+            cover.set_track(state.title, state.artist)
             cover.set_playing(state.playing, state.has_track)
             if track_changed:
                 cover.kick(1.0)
@@ -555,6 +1115,16 @@ class SpotApp(App[None]):
         if now_marker != self._now_marker:
             self._now_marker = now_marker
             self._refresh_track_markers()
+        if self._np_screen is not None:
+            try:
+                self._np_screen.apply_state(state)
+            except Exception:
+                pass
+        if self._lyrics_screen is not None:
+            try:
+                self._lyrics_screen.apply_state(state)
+            except Exception:
+                pass
 
     # -- title / cover / animation ------------------------------------------------
     def _paint_title(self) -> None:
@@ -585,14 +1155,42 @@ class SpotApp(App[None]):
             cover = self.query_one("#cover", CoverArt)
         except Exception:
             return
-        if not url:
+        cols, rows = self._cover_geom
+        if cover_protocol() == "outline":
+            if not url or cols <= 0:
+                cover.set_braille_grid(None)
+                return
+
+            async def braille_worker() -> None:
+                try:
+                    grid = await asyncio.to_thread(load_cover_braille, url, cols, rows)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.log.debug(f"cover braille unavailable: {exc!r}")
+                    if token == self._cover_seq and not self._stopping:
+                        try:
+                            cover.set_braille_grid(None)
+                        except Exception:
+                            pass
+                    return
+                if token != self._cover_seq or self._stopping:
+                    return
+                try:
+                    cover.set_braille_grid(grid)
+                except Exception:
+                    pass
+
+            self._cover_task = asyncio.create_task(braille_worker())
+            return
+        if not url or cols <= 0:
             cover.set_pixels(None)
             return
 
         async def worker() -> None:
             try:
-                pixels = await asyncio.to_thread(
-                    load_cover_pixels, url, COVER_COLS, COVER_ROWS
+                pixels, sixel = await asyncio.to_thread(
+                    _load_cover_result, url, cols, rows
                 )
             except asyncio.CancelledError:
                 raise
@@ -607,7 +1205,7 @@ class SpotApp(App[None]):
             if token != self._cover_seq or self._stopping:
                 return
             try:
-                cover.set_pixels(pixels)
+                cover.set_pixels(pixels, sixel=sixel)
             except Exception:
                 pass
 
@@ -766,6 +1364,14 @@ class SpotApp(App[None]):
             self.query_one("#eq", Static).update(self._eq_text(self._anim_clock))
         except Exception:
             pass
+        # Keep synced lyrics advancing smoothly between polls -------------------
+        if self._lyrics_screen is not None and self.state.duration_ms > 0:
+            try:
+                self._lyrics_screen.update_position(
+                    int(round(self._seek_shown * self.state.duration_ms))
+                )
+            except Exception:
+                pass
         # Braille spinner while a search / playlist load is in flight ------------
         if self._view_loading:
             self._spin_time += dt
@@ -1238,10 +1844,47 @@ class SpotApp(App[None]):
         else:
             self.screen.set_focus(None)
 
+    def _clear_main_cover_overlay(self) -> None:
+        try:
+            self.query_one("#cover", CoverArt).clear_overlay()
+        except Exception:
+            pass
+
+    def _redraw_main_cover_overlay(self) -> None:
+        try:
+            self.query_one("#cover", CoverArt).schedule_overlay_redraw()
+        except Exception:
+            pass
+
     def action_help(self) -> None:
         if isinstance(self.screen, HelpScreen):
             return
-        self.push_screen(HelpScreen())
+        self._clear_main_cover_overlay()
+        self.push_screen(HelpScreen(), callback=lambda _r=None: self._redraw_main_cover_overlay())
+
+    def action_cover(self) -> None:
+        if isinstance(self.screen, NowPlayingScreen):
+            return
+        self._clear_main_cover_overlay()
+        screen = NowPlayingScreen(self.state)
+        self._np_screen = screen
+        self.push_screen(screen, callback=self._on_np_closed)
+
+    def _on_np_closed(self, _result: Any = None) -> None:
+        self._np_screen = None
+        self._redraw_main_cover_overlay()
+
+    def action_lyrics(self) -> None:
+        if isinstance(self.screen, LyricsScreen):
+            return
+        self._clear_main_cover_overlay()
+        screen = LyricsScreen(self.state)
+        self._lyrics_screen = screen
+        self.push_screen(screen, callback=self._on_lyrics_closed)
+
+    def _on_lyrics_closed(self, _result: Any = None) -> None:
+        self._lyrics_screen = None
+        self._redraw_main_cover_overlay()
 
     def action_play_pause(self) -> None:
         if not self._logged_in():
@@ -1417,6 +2060,10 @@ class SpotApp(App[None]):
         widget_id = getattr(widget, "id", None)
         if not widget_id:
             return
+        if widget_id == "cover":
+            event.stop()
+            self.action_cover()
+            return
         if widget_id in {
             "seekbar",
             "volbar",
@@ -1434,15 +2081,35 @@ class SpotApp(App[None]):
             self._handle_click(widget_id, event.x)
 
     # -- resize -----------------------------------------------------------------
-    def _apply_responsive(self, width: int) -> None:
+    @staticmethod
+    def _cover_geometry_for(width: int, height: int) -> tuple[int, int]:
+        """Player-bar cover grid: 16×16 px when it fits, hidden otherwise."""
+        if width >= 96 and height >= 26:
+            return (COVER_COLS, COVER_ROWS)
+        return (0, 0)
+
+    def _apply_responsive(self, width: int, height: int | None = None) -> None:
+        if height is None:
+            height = self.size.height
         try:
             self.query_one("#sidebar").set_class(width < 90, "compact")
         except Exception:
             pass
-        try:
-            self.query_one("#cover", CoverArt).display = width >= 96
-        except Exception:
-            pass
+        geometry = self._cover_geometry_for(width, height)
+        if geometry != self._cover_geom:
+            self._cover_geom = geometry
+            cols, rows = geometry
+            try:
+                cover = self.query_one("#cover", CoverArt)
+                cover.display = cols > 0
+                if cols > 0:
+                    cover.set_geometry(cols, rows)
+                else:
+                    cover.clear_overlay()
+            except Exception:
+                pass
+            if cols > 0 and self._cover_url:
+                self._start_cover_load(self._cover_url)
         try:
             self.query_one("#player").set_class(width < 78, "-tight")
         except Exception:
@@ -1452,13 +2119,14 @@ class SpotApp(App[None]):
         if not self.is_mounted:
             return
         width = event.size.width
-        self._apply_responsive(width)
+        self._apply_responsive(width, event.size.height)
         if width < 104:
             if self.queue_visible and not self._queue_pinned_narrow:
                 self._toggle_queue_visible(False)
         else:
             self._queue_pinned_narrow = False
         self._render_bars()
+        self._redraw_main_cover_overlay()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1481,6 +2149,7 @@ def main(argv: list[str] | None = None) -> None:
         version=f"spot {__version__}",
     )
     parser.parse_args(argv)
+    set_sixel_enabled(detect_sixel_support())
     SpotApp().run()
 
 

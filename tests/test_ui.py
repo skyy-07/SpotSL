@@ -964,6 +964,7 @@ async def test_cover_widget_renders_placeholder_and_loads_cover_art(
         calls.append((url, cols, rows))
         return grid
 
+    monkeypatch.setenv("SPOT_COVER_PROTOCOL", "halfblock")
     monkeypatch.setattr(app_module, "load_cover_pixels", fake_loader)
     service = FakeService()
     app = SpotApp(service, poll_interval=0.05)
@@ -1019,6 +1020,7 @@ async def test_stale_cover_load_does_not_overwrite_newer_cover(
             return old_grid
         return new_grid
 
+    monkeypatch.setenv("SPOT_COVER_PROTOCOL", "halfblock")
     monkeypatch.setattr(app_module, "load_cover_pixels", fake_loader)
     service = FakeService()
     service.state.cover = ""

@@ -197,10 +197,167 @@ def test_render_cover_text_accepts_decoded_pixels() -> None:
         pixels, animator, playing=False, has_track=True, cols=COVER_COLS, rows=COVER_ROWS
     )
     lines = text.plain.splitlines()
-    assert len(lines) == 7
-    assert all(len(line) == 14 for line in lines)
+    assert len(lines) == COVER_ROWS + 2
+    assert all(len(line) == COVER_COLS + 2 for line in lines)
     # Invalid-sized pixel grids fall back to the placeholder instead of crashing.
     broken = render_cover_text(
         [[(0, 0, 0)]], animator, playing=False, has_track=False, cols=COVER_COLS, rows=COVER_ROWS
     )
-    assert len(broken.plain.splitlines()) == 7
+    assert len(broken.plain.splitlines()) == COVER_ROWS + 2
+
+
+def test_render_cover_text_does_not_tint_interior_pixels_with_border_glow() -> None:
+    color = (10, 20, 80)
+    pixels = [[color for _ in range(COVER_COLS)] for _ in range(COVER_ROWS * 2)]
+    animator = OutlineAnimator(len(perimeter_positions(COVER_COLS, COVER_ROWS)))
+    animator.kick_off(1.0)
+    animator.phase = 8.0
+    text = render_cover_text(
+        pixels, animator, playing=True, has_track=True, cols=COVER_COLS, rows=COVER_ROWS
+    )
+    interior_spans = [
+        span for span in text.spans if text.plain[span.start : span.end] == "▀"
+    ]
+    assert len(interior_spans) == COVER_COLS * COVER_ROWS
+    for span in interior_spans:
+        assert span.style is not None
+        assert span.style.color is not None and span.style.color.triplet == color
+        assert span.style.bgcolor is not None and span.style.bgcolor.triplet == color
+
+
+def test_render_cover_text_blank_interior_for_sixel() -> None:
+    animator = OutlineAnimator(len(perimeter_positions(COVER_COLS, COVER_ROWS)))
+    text = render_cover_text(
+        None,
+        animator,
+        playing=True,
+        has_track=True,
+        cols=COVER_COLS,
+        rows=COVER_ROWS,
+        blank_interior=True,
+    )
+    lines = text.plain.splitlines()
+    assert len(lines) == COVER_ROWS + 2
+    assert lines[0].startswith("╭") and lines[0].endswith("╮")
+    assert lines[-1].startswith("╰") and lines[-1].endswith("╯")
+    for line in lines[1:-1]:
+        assert line == "│" + (" " * COVER_COLS) + "│"
+
+
+def test_sixel_detection_and_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spot.sixel import (
+        clear_sixel_cells,
+        detect_sixel_support,
+        encode_sixel,
+        frame_sixel,
+        parse_da1_sixel,
+        target_pixel_size,
+    )
+
+    assert parse_da1_sixel(b"\x1b[?61;4;6;7;21;22c") is True
+    assert parse_da1_sixel(b"\x1b[?62;1;2;6;22c") is False
+    assert parse_da1_sixel(b"garbage") is False
+
+    monkeypatch.setenv("SPOT_COVER_PROTOCOL", "sixel")
+    assert detect_sixel_support(probe=False) is True
+    monkeypatch.setenv("SPOT_COVER_PROTOCOL", "halfblock")
+    assert detect_sixel_support(probe=False) is False
+    monkeypatch.setenv("SPOT_COVER_PROTOCOL", "auto")
+    assert detect_sixel_support(probe=False) is False
+
+    assert target_pixel_size(16, 8, cell_size=(10, 20)) == (156, 156)
+    assert target_pixel_size(12, 8, cell_size=(10, 20)) == (120, 120)
+
+    payload = encode_sixel(_png_bytes(64, 64, color=(20, 200, 60)), 16, 8, cell_size=(10, 20))
+    assert payload.startswith('\x1bP0;1q"1;1;156;156')
+    assert payload.endswith("\x1b\\")
+    assert ";2;" in payload  # RGB palette definition
+    # Solid image must emit actual filled sixel bands ('~' = 6 vertical bits set), not empty dashes.
+    assert "~" in payload
+    assert "!156~" in payload
+
+    framed = frame_sixel(payload, col=4, row=3)
+    assert framed.startswith("\x1b[?2026h\x1b7\x1b[3;4H")
+    assert framed.endswith("\x1b8\x1b[?2026l")
+
+    cleared = clear_sixel_cells(4, 3, 16, 8, "#10161d")
+    assert "\x1b[3;4H" in cleared
+    assert "48;2;16;22;29m" in cleared
+
+    from spot.sixel import frame_border_cells
+
+    border = frame_border_cells(
+        [(3, 2, "╭", (29, 185, 84)), (4, 2, "─", (29, 185, 84))]
+    )
+    assert border.startswith("\x1b[?2026h\x1b7")
+    assert "\x1b[2;3H\x1b[38;2;29;185;84m╭" in border
+    assert "\x1b[2;4H─" in border  # same color omitted for compactness
+    assert border.endswith("\x1b[0m\x1b8\x1b[?2026l")
+
+
+def test_local_outline_art_is_deterministic_and_covers_all_motifs() -> None:
+    from spot.cover import cover_protocol, render_outline_cover_text
+    from spot.outline_art import MOTIFS, render_outline_rows, track_motif
+
+    assert cover_protocol() == "outline"
+    # Same track always produces the exact same motif and Braille frame.
+    a = render_outline_rows("Veridis Quo", "Daft Punk", COVER_COLS, COVER_ROWS, time=0.0, playing=True, has_track=True)
+    b = render_outline_rows("Veridis Quo", "Daft Punk", COVER_COLS, COVER_ROWS, time=0.0, playing=True, has_track=True)
+    assert [r.plain for r in a] == [r.plain for r in b]
+    assert len(a) == COVER_ROWS
+    assert all(len(r.plain) == COVER_COLS for r in a)
+
+    # Idle state renders the note outline without crashing.
+    idle = render_outline_rows("", "", COVER_COLS, COVER_ROWS, playing=False, has_track=False)
+    assert len(idle) == COVER_ROWS
+    assert any(ch for r in idle for ch in r.plain if "\u2800" <= ch <= "\u28ff")
+
+    # Different track titles exercise every motif cleanly.
+    seen_motifs = {track_motif(f"Song {i}", f"Artist {i}") for i in range(40)}
+    assert set(MOTIFS).issubset(seen_motifs)
+
+    animator = OutlineAnimator(len(perimeter_positions(COVER_COLS, COVER_ROWS)))
+    framed = render_outline_cover_text(
+        "Midnight City", "M83", animator, cols=COVER_COLS, rows=COVER_ROWS, playing=True, has_track=True
+    )
+    lines = framed.plain.splitlines()
+    assert len(lines) == COVER_ROWS + 2
+    assert all(len(line) == COVER_COLS + 2 for line in lines)
+    assert lines[0].startswith("╭") and lines[-1].endswith("╯")
+    assert any("\u2800" <= ch <= "\u28ff" for line in lines[1:-1] for ch in line)
+
+
+def test_cover_bytes_to_braille_grid_produces_clean_coloured_outline() -> None:
+    from PIL import Image, ImageDraw
+    from spot.cover import render_outline_cover_text
+    from spot.outline_art import cover_bytes_to_braille_grid
+
+    img = Image.new("RGB", (200, 200), (10, 10, 14))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((40, 40, 160, 160), outline=(255, 80, 120), width=12)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+
+    grid = cover_bytes_to_braille_grid(buf.getvalue(), COVER_COLS, COVER_ROWS)
+    assert len(grid) == COVER_ROWS
+    assert all(len(row) == COVER_COLS for row in grid)
+    # Dark corner stays blank (no stray Bayer dust).
+    assert grid[0][0][0] == " "
+    # Bright ring cells contain Braille characters with warm/reddish colour.
+    braille_chars = [ch for row in grid for ch, _ in row if "\u2800" <= ch <= "\u28ff"]
+    assert len(braille_chars) > 10
+
+    animator = OutlineAnimator(len(perimeter_positions(COVER_COLS, COVER_ROWS)))
+    framed = render_outline_cover_text(
+        "Test",
+        "Artist",
+        animator,
+        cols=COVER_COLS,
+        rows=COVER_ROWS,
+        playing=True,
+        has_track=True,
+        braille_grid=grid,
+    )
+    lines = framed.plain.splitlines()
+    assert len(lines) == COVER_ROWS + 2
+    assert all(len(line) == COVER_COLS + 2 for line in lines)

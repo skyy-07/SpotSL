@@ -14,32 +14,73 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import time
 import urllib.request
 from collections import OrderedDict
+from dataclasses import dataclass
+from functools import lru_cache
 
+from rich.color import Color
+from rich.style import Style
 from rich.text import Text
+
+from .outline_art import (
+    cover_bytes_to_braille_grid,
+    render_braille_grid_rows,
+    render_outline_rows,
+)
+from .sixel import (
+    clear_sixel_cells,
+    encode_sixel,
+    frame_border_cells,
+    frame_sixel,
+    is_sixel_enabled,
+    write_raw,
+)
 
 try:  # Textual is a hard dependency of spot, guarded so pure helpers stay importable.
     from textual.widgets import Static
 except Exception:  # pragma: no cover - only when Textual is missing
     Static = object  # type: ignore[assignment,misc]
 
-# Geometry of the cover inside the player bar (cells, not pixels).
-COVER_COLS = 12
-COVER_ROWS = 5
+# Default geometry of the player-bar cover (terminal cells, not pixels).
+# Half-block rendering gives 2 vertical pixels per cell, so 16×8 cells = 16×16
+# pixels.  The Now Playing screen renders a much larger grid.
+COVER_COLS = 16
+COVER_ROWS = 8
+
+# Spotify image URLs encode the rendition size in the first 16 hex characters
+# of the image id.  Prefer the 640×640 version when a smaller one is supplied.
+_HI_RES_PREFIX = "ab67616d0000b273"
+_LO_RES_PREFIXES = (
+    "ab67616d000011eb",  # 64×64 (older covers)
+    "ab67616d00004851",  # 64×64
+    "ab67616d00001e02",  # 300×300
+)
+_CDN_IMAGE_MARKER = "i.scdn.co/image/"
 
 _FRAMES_PER_SECOND = 12.0
 _TIMEOUT = 6.0
 _MAX_IMAGE_BYTES = 2_500_000
-_CACHE_LIMIT = 24
+_CACHE_LIMIT = 16
+_CACHE_MAX_BYTES = 12 * 1024 * 1024
 _BYTES_CACHE: OrderedDict[str, bytes] = OrderedDict()
+_BYTES_CACHE_TOTAL = 0
 
 # Palette for the outline (kept in sync with spot/app.py).
 _BORDER_DIM = (34, 48, 60)
 _GREEN = (29, 185, 84)
 _GLOW = (226, 255, 238)
-_SPILL = (150, 255, 196)
+_SIXEL_BG = "#10161d"
+
+
+@dataclass(frozen=True)
+class CoverPayload:
+    """Decoded cover image: half-block pixel grid plus optional Sixel payload."""
+
+    pixels: list[list[tuple[int, int, int]]]
+    sixel: str | None = None
 
 
 class CoverArtError(Exception):
@@ -78,6 +119,17 @@ def mix_hex(first: str, second: str, amount: float) -> str:
 
 
 # -- download / decode -----------------------------------------------------------
+def hi_res_cover_url(url: str) -> str:
+    """Best-effort swap of a small Spotify CDN rendition for the 640px one."""
+    marker_at = url.find(_CDN_IMAGE_MARKER)
+    if marker_at < 0:
+        return url
+    start = marker_at + len(_CDN_IMAGE_MARKER)
+    if url[start : start + 16] in _LO_RES_PREFIXES:
+        return url[:start] + _HI_RES_PREFIX + url[start + 16 :]
+    return url
+
+
 def fetch_cover_bytes(url: str, timeout: float = _TIMEOUT) -> bytes:
     """Download (or return cached) image bytes for a cover URL."""
     if not url:
@@ -88,20 +140,40 @@ def fetch_cover_bytes(url: str, timeout: float = _TIMEOUT) -> bytes:
     if cached is not None:
         _BYTES_CACHE.move_to_end(url)
         return cached
-    request = urllib.request.Request(url, headers={"User-Agent": "spot-terminal/0.1"})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = response.read(_MAX_IMAGE_BYTES + 1)
-    except Exception as exc:  # urllib raises many exception types
-        raise CoverArtError(f"download failed: {exc}") from exc
-    if len(data) > _MAX_IMAGE_BYTES:
-        raise CoverArtError("cover image is too large")
-    if not data:
-        raise CoverArtError("empty cover image")
-    _BYTES_CACHE[url] = data
-    while len(_BYTES_CACHE) > _CACHE_LIMIT:
-        _BYTES_CACHE.popitem(last=False)
-    return data
+    candidates = [url]
+    upgraded = hi_res_cover_url(url)
+    if upgraded != url:
+        candidates.insert(0, upgraded)
+    last_error: Exception | None = None
+    for candidate in candidates:
+        request = urllib.request.Request(
+            candidate, headers={"User-Agent": "spot-terminal/0.1"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = response.read(_MAX_IMAGE_BYTES + 1)
+        except Exception as exc:  # urllib raises many exception types
+            last_error = exc
+            continue
+        if len(data) > _MAX_IMAGE_BYTES:
+            last_error = CoverArtError("cover image is too large")
+            continue
+        if not data:
+            last_error = CoverArtError("empty cover image")
+            continue
+        global _BYTES_CACHE_TOTAL
+        old = _BYTES_CACHE.pop(url, None)
+        if old is not None:
+            _BYTES_CACHE_TOTAL -= len(old)
+        _BYTES_CACHE[url] = data
+        _BYTES_CACHE_TOTAL += len(data)
+        while _BYTES_CACHE and (
+            len(_BYTES_CACHE) > _CACHE_LIMIT or _BYTES_CACHE_TOTAL > _CACHE_MAX_BYTES
+        ):
+            _, evicted = _BYTES_CACHE.popitem(last=False)
+            _BYTES_CACHE_TOTAL -= len(evicted)
+        return data
+    raise CoverArtError(f"download failed: {last_error}") from last_error
 
 
 def decode_cover(data: bytes, cols: int, rows: int) -> list[list[tuple[int, int, int]]]:
@@ -113,12 +185,13 @@ def decode_cover(data: bytes, cols: int, rows: int) -> list[list[tuple[int, int,
     except Exception as exc:  # pragma: no cover - Pillow is a dependency
         raise CoverArtError("Pillow is not installed") from exc
     try:
-        image = Image.open(io.BytesIO(data))
-        image = image.convert("RGB")
+        with Image.open(io.BytesIO(data)) as opened:
+            image = opened.convert("RGB")
     except Exception as exc:
         raise CoverArtError(f"could not decode cover image: {exc}") from exc
     width, height = image.size
     if width <= 0 or height <= 0:
+        image.close()
         raise CoverArtError("cover image has no pixels")
     side = min(width, height)
     left = (width - side) // 2
@@ -127,10 +200,12 @@ def decode_cover(data: bytes, cols: int, rows: int) -> list[list[tuple[int, int,
         resample = Image.Resampling.LANCZOS
     except AttributeError:  # pragma: no cover - very old Pillow
         resample = Image.LANCZOS
-    image = image.crop((left, top, left + side, top + side)).resize(
-        (cols, rows * 2), resample
-    )
-    raw = image.tobytes()
+    cropped = image.crop((left, top, left + side, top + side))
+    image.close()
+    resized = cropped.resize((cols, rows * 2), resample)
+    cropped.close()
+    raw = resized.tobytes()
+    resized.close()
     stride = cols * 3
     grid: list[list[tuple[int, int, int]]] = []
     for y in range(rows * 2):
@@ -148,6 +223,26 @@ def load_cover_pixels(url: str, cols: int = COVER_COLS, rows: int = COVER_ROWS) 
     return decode_cover(fetch_cover_bytes(url), cols, rows)
 
 
+def load_cover_payload(
+    url: str,
+    cols: int = COVER_COLS,
+    rows: int = COVER_ROWS,
+    *,
+    with_sixel: bool | None = None,
+) -> CoverPayload:
+    """Blocking helper: fetch cover bytes, decode pixels, and optionally encode Sixel."""
+    raw = fetch_cover_bytes(url)
+    pixels = decode_cover(raw, cols, rows)
+    use_sixel = is_sixel_enabled() if with_sixel is None else with_sixel
+    sixel: str | None = None
+    if use_sixel:
+        try:
+            sixel = encode_sixel(raw, cols, rows)
+        except Exception:
+            sixel = None
+    return CoverPayload(pixels=pixels, sixel=sixel)
+
+
 # -- placeholder artwork ---------------------------------------------------------
 _NOTE_MASK = (
     "......##....",
@@ -163,37 +258,46 @@ _NOTE_MASK = (
 )
 
 
+@lru_cache(maxsize=48)
 def placeholder_pixels(
     cols: int = COVER_COLS, rows: int = COVER_ROWS, *, dim: bool = False
-) -> list[list[tuple[int, int, int]]]:
-    """A small gradient tile with a music note, used while nothing is playing."""
+) -> tuple[tuple[tuple[int, int, int], ...], ...]:
+    """A gradient tile with a scaled music note, used while nothing is playing."""
     top_bg = (17, 38, 32)
     bottom_bg = (10, 19, 27)
-    grid: list[list[tuple[int, int, int]]] = []
     height = rows * 2
+    mask_h = len(_NOTE_MASK)
+    mask_w = max(len(line) for line in _NOTE_MASK)
+    scale = max(1, int(min(cols * 0.68 / mask_w, height * 0.72 / mask_h)))
+    note_w = mask_w * scale
+    note_h = mask_h * scale
+    offset_x = max(0, (cols - note_w) // 2)
+    offset_y = max(0, (height - note_h) // 2)
+    grid: list[list[tuple[int, int, int]]] = []
     for y in range(height):
         row: list[tuple[int, int, int]] = []
         for x in range(cols):
             bg = blend_rgb(top_bg, bottom_bg, y / max(1, height - 1))
-            glyph = (
-                y < len(_NOTE_MASK)
-                and x < len(_NOTE_MASK[y])
-                and _NOTE_MASK[y][x] == "#"
-            )
+            glyph = False
+            mx = (x - offset_x) // scale if x >= offset_x else -1
+            my = (y - offset_y) // scale if y >= offset_y else -1
+            if 0 <= my < mask_h and 0 <= mx < len(_NOTE_MASK[my]):
+                glyph = _NOTE_MASK[my][mx] == "#"
             if glyph:
-                glow = 0.55 + 0.45 * (1.0 - y / max(1, height - 1))
+                glow = 0.55 + 0.45 * (1.0 - (y - offset_y) / max(1, note_h))
                 if dim:
                     glow *= 0.45
                 row.append(blend_rgb((18, 96, 54), (52, 246, 124), glow))
             else:
                 row.append(bg)
-        grid.append(row)
-    return grid
+        grid.append(tuple(row))
+    return tuple(grid)
 
 
 # -- animated outline ------------------------------------------------------------
-def perimeter_positions(cols: int, rows: int) -> list[tuple[int, int]]:
-    """Clockwise list of border cell coordinates for a ``cols``×``rows`` interior."""
+@lru_cache(maxsize=64)
+def perimeter_positions(cols: int, rows: int) -> tuple[tuple[int, int], ...]:
+    """Clockwise tuple of border cell coordinates for a ``cols``×``rows`` interior."""
     width = cols + 2
     height = rows + 2
     cells: list[tuple[int, int]] = []
@@ -201,7 +305,12 @@ def perimeter_positions(cols: int, rows: int) -> list[tuple[int, int]]:
     cells.extend((width - 1, y) for y in range(1, height))
     cells.extend((x, height - 1) for x in range(width - 2, -1, -1))
     cells.extend((0, y) for y in range(height - 2, 0, -1))
-    return cells
+    return tuple(cells)
+
+
+@lru_cache(maxsize=64)
+def _perimeter_index(cols: int, rows: int) -> dict[tuple[int, int], int]:
+    return {pos: idx for idx, pos in enumerate(perimeter_positions(cols, rows))}
 
 
 def _border_glyph(x: int, y: int, width: int, height: int) -> str:
@@ -236,8 +345,8 @@ class OutlineAnimator:
     def update(self, dt: float, *, playing: bool, active: bool) -> None:
         dt = clamp(dt, 0.0, 0.25)
         self.time += dt
-        base_speed = 7.5 if playing else 1.7
-        boost = 78.0 * self.kick * (1.0 if playing else 0.45)
+        base_speed = self.perimeter / (5.0 if playing else 14.0)
+        boost = self.perimeter * 1.9 * self.kick * (1.0 if playing else 0.45)
         self.phase = (self.phase + (base_speed + boost) * dt) % self.perimeter
         self.kick *= math.exp(-dt * 2.7)
         if self.kick < 0.002:
@@ -272,6 +381,18 @@ def border_rgb(intensity: float) -> tuple[int, int, int]:
     return blend_rgb(_GREEN, _GLOW, (t - 0.55) / 0.45)
 
 
+@lru_cache(maxsize=1024)
+def _fg_style(rgb: tuple[int, int, int]) -> Style:
+    return Style(color=Color.from_rgb(*rgb))
+
+
+@lru_cache(maxsize=4096)
+def _half_style(
+    top: tuple[int, int, int], bottom: tuple[int, int, int]
+) -> Style:
+    return Style(color=Color.from_rgb(*top), bgcolor=Color.from_rgb(*bottom))
+
+
 def render_cover_text(
     pixels: list[list[tuple[int, int, int]]] | None,
     animator: OutlineAnimator,
@@ -280,30 +401,33 @@ def render_cover_text(
     rows: int = COVER_ROWS,
     playing: bool = False,
     has_track: bool = False,
+    blank_interior: bool = False,
 ) -> Text:
-    """Build the Rich Text (border + half-block picture) for the cover widget."""
-    from rich.color import Color
-    from rich.style import Style
-
+    """Build the Rich Text (border + half-block picture or Sixel placeholder)."""
     width = cols + 2
     height = rows + 2
-    if pixels is None or len(pixels) != rows * 2 or any(len(r) != cols for r in pixels):
-        pixels = placeholder_pixels(cols, rows, dim=not has_track)
+    if not blank_interior:
+        if pixels is None or len(pixels) != rows * 2 or any(len(r) != cols for r in pixels):
+            pixels = placeholder_pixels(cols, rows, dim=not has_track)
     positions = perimeter_positions(cols, rows)
     intensities = animator.intensities(playing=playing, active=has_track)
-    pos_index = {pos: idx for idx, pos in enumerate(positions)}
+    pos_index = _perimeter_index(cols, rows)
 
-    def glow_at(x: int, y: int) -> float:
-        idx = pos_index.get((x, y))
-        return intensities[idx] if idx is not None else 0.0
-
-    border_styles = [
-        Style(color=Color.from_rgb(*border_rgb(value))) for value in intensities
-    ]
+    border_styles = [_fg_style(border_rgb(value)) for value in intensities]
+    blank_style = _fg_style((16, 22, 29))
+    blank_row = " " * cols if blank_interior else ""
     text = Text(no_wrap=True, overflow="crop")
     for y in range(height):
         if y:
             text.append("\n")
+        if blank_interior and 0 < y < height - 1:
+            text.append(_border_glyph(0, y, width, height), style=border_styles[pos_index[(0, y)]])
+            text.append(blank_row, style=blank_style)
+            text.append(
+                _border_glyph(width - 1, y, width, height),
+                style=border_styles[pos_index[(width - 1, y)]],
+            )
+            continue
         for x in range(width):
             if x == 0 or y == 0 or x == width - 1 or y == height - 1:
                 text.append(
@@ -313,33 +437,96 @@ def render_cover_text(
                 continue
             top_pixel = pixels[(y - 1) * 2][x - 1]
             bottom_pixel = pixels[(y - 1) * 2 + 1][x - 1]
-            glow = max(
-                glow_at(x, 0),
-                glow_at(x, height - 1),
-                glow_at(0, y),
-                glow_at(width - 1, y),
-            )
-            if glow > 0.06 and has_track:
-                spill = min(0.5, glow * 0.5)
-                top_pixel = blend_rgb(top_pixel, _SPILL, spill)
-                bottom_pixel = blend_rgb(bottom_pixel, _SPILL, spill)
             text.append(
                 "▀",
-                style=Style(
-                    color=Color.from_rgb(*top_pixel),
-                    bgcolor=Color.from_rgb(*bottom_pixel),
+                style=_half_style(
+                    (int(top_pixel[0]), int(top_pixel[1]), int(top_pixel[2])),
+                    (int(bottom_pixel[0]), int(bottom_pixel[1]), int(bottom_pixel[2])),
                 ),
             )
     return text
 
 
+def load_cover_braille(
+    url: str, cols: int = COVER_COLS, rows: int = COVER_ROWS
+) -> tuple[tuple[tuple[str, tuple[int, int, int]], ...], ...]:
+    """Blocking helper: fetch cover image and convert it to coloured Braille art."""
+    return cover_bytes_to_braille_grid(fetch_cover_bytes(url), cols, rows)
+
+
+def render_outline_cover_text(
+    title: str,
+    artist: str,
+    animator: OutlineAnimator,
+    *,
+    cols: int = COVER_COLS,
+    rows: int = COVER_ROWS,
+    playing: bool = False,
+    has_track: bool = False,
+    braille_grid: tuple[tuple[tuple[str, tuple[int, int, int]], ...], ...] | None = None,
+) -> Text:
+    """Build the Rich Text (animated border + cover Braille art or procedural motif)."""
+    width = cols + 2
+    height = rows + 2
+    positions = perimeter_positions(cols, rows)
+    intensities = animator.intensities(playing=playing, active=has_track)
+    pos_index = _perimeter_index(cols, rows)
+    border_styles = [_fg_style(border_rgb(value)) for value in intensities]
+    if (
+        braille_grid is not None
+        and len(braille_grid) == rows
+        and all(len(row) == cols for row in braille_grid)
+    ):
+        inner_rows = render_braille_grid_rows(braille_grid, playing=playing)
+    else:
+        inner_rows = render_outline_rows(
+            title,
+            artist,
+            cols,
+            rows,
+            time=animator.time,
+            playing=playing,
+            has_track=has_track,
+        )
+    text = Text(no_wrap=True, overflow="crop")
+    for y in range(height):
+        if y:
+            text.append("\n")
+        if y == 0 or y == height - 1:
+            for x in range(width):
+                text.append(
+                    _border_glyph(x, y, width, height),
+                    style=border_styles[pos_index[(x, y)]],
+                )
+            continue
+        text.append(
+            _border_glyph(0, y, width, height),
+            style=border_styles[pos_index[(0, y)]],
+        )
+        text.append_text(inner_rows[y - 1])
+        text.append(
+            _border_glyph(width - 1, y, width, height),
+            style=border_styles[pos_index[(width - 1, y)]],
+        )
+    return text
+
+
+def cover_protocol() -> str:
+    """Return active cover rendering mode: ``outline`` (default), ``halfblock``, or ``sixel``."""
+    raw = os.environ.get("SPOT_COVER_PROTOCOL", "outline").strip().lower()
+    if raw in ("sixel", "1", "true", "on"):
+        return "sixel"
+    if raw in ("halfblock", "halfblocks", "half", "image", "pixel"):
+        return "halfblock"
+    return "outline"
+
+
 class CoverArt(Static):
-    """Player-bar cover art with an animated outlined frame."""
+    """Cover art with an animated outlined frame (``cols`` × ``rows`` cells)."""
 
     DEFAULT_CSS = """
     CoverArt {
-        width: 14;
-        height: 7;
+        background: transparent;
     }
     """
 
@@ -347,7 +534,14 @@ class CoverArt(Static):
         super().__init__(**kwargs)  # type: ignore[arg-type]
         self.cols = cols
         self.rows = rows
+        self._braille_rows_cache = None
         self._pixels: list[list[tuple[int, int, int]]] | None = None
+        self._braille_grid: tuple[tuple[tuple[str, tuple[int, int, int]], ...], ...] | None = None
+        self._braille_rows_cache: tuple[bool, list[Text]] | None = None
+        self._sixel: str | None = None
+        self._track_title = ""
+        self._track_artist = ""
+        self._last_overlay_region: tuple[int, int, int, int] | None = None
         self._has_track = False
         self._playing = False
         self._animator = OutlineAnimator(len(perimeter_positions(cols, rows)))
@@ -358,32 +552,258 @@ class CoverArt(Static):
     def pixels(self) -> list[list[tuple[int, int, int]]] | None:
         return self._pixels
 
+    @property
+    def sixel(self) -> str | None:
+        return self._sixel
+
+    @property
+    def braille_grid(
+        self,
+    ) -> tuple[tuple[tuple[str, tuple[int, int, int]], ...], ...] | None:
+        return self._braille_grid
+
+    def set_braille_grid(
+        self,
+        grid: tuple[tuple[tuple[str, tuple[int, int, int]], ...], ...] | None,
+    ) -> None:
+        """Display a precomputed coloured Braille cover grid inside the frame."""
+        self._braille_grid = grid
+        self._braille_rows_cache = None
+        if self._use_outline_mode():
+            self._refresh()
+
+    def _use_outline_mode(self) -> bool:
+        """Use local Braille outline art when in default outline mode and no pixels were set."""
+        return cover_protocol() == "outline" and self._pixels is None
+
+    def set_track(self, title: str, artist: str) -> None:
+        """Update track metadata used to generate deterministic local outline art."""
+        if title == self._track_title and artist == self._track_artist:
+            return
+        self._track_title = title
+        self._track_artist = artist
+        if self._use_outline_mode() and self.is_mounted:
+            self._refresh()
+
+    def _sixel_active(self) -> bool:
+        return bool(self._sixel and is_sixel_enabled())
+
+    def set_geometry(self, cols: int, rows: int) -> None:
+        """Resize the artwork grid (keeps the current image until reloaded)."""
+        if cols == self.cols and rows == self.rows:
+            return
+        self.clear_overlay()
+        self.cols = cols
+        self.rows = rows
+        self._braille_rows_cache = None
+        old = self._animator
+        self._animator = OutlineAnimator(len(perimeter_positions(cols, rows)))
+        self._animator.kick = old.kick
+        self._animator.time = old.time
+        if self.is_mounted:
+            self.styles.width = cols + 2
+            self.styles.height = rows + 2
+        self._refresh()
+
+    def _apply_geometry_styles(self) -> None:
+        self.styles.width = self.cols + 2
+        self.styles.height = self.rows + 2
+
     def on_mount(self) -> None:
+        self._apply_geometry_styles()
         self._last_tick = time.monotonic()
         self._refresh()
         self._timer = self.set_interval(1.0 / _FRAMES_PER_SECOND, self._tick)
+        if self._sixel_active():
+            self.schedule_overlay_redraw()
+
+    def on_unmount(self) -> None:
+        self.clear_overlay()
+        self._sixel = None
+        self._braille_rows_cache = None
 
     def set_playing(self, playing: bool, has_track: bool) -> None:
+        changed = (playing != self._playing) or (has_track != self._has_track)
         self._playing = playing
         self._has_track = has_track
+        if changed and self._sixel_active():
+            self._refresh()
 
-    def set_pixels(self, pixels: list[list[tuple[int, int, int]]] | None) -> None:
+    def set_pixels(
+        self,
+        pixels: list[list[tuple[int, int, int]]] | None,
+        *,
+        sixel: str | None = None,
+    ) -> None:
+        had_sixel = self._sixel_active()
         self._pixels = pixels
+        self._sixel = sixel if pixels is not None else None
         self._refresh()
+        if self._sixel_active():
+            self.schedule_overlay_redraw()
+        elif had_sixel:
+            self.clear_overlay()
+
+    def set_sixel(self, sixel: str | None) -> None:
+        """Update only the Sixel payload without changing decoded fallback pixels."""
+        had_sixel = self._sixel_active()
+        self._sixel = sixel
+        self._refresh()
+        if self._sixel_active():
+            self.schedule_overlay_redraw()
+        elif had_sixel:
+            self.clear_overlay()
 
     def kick(self, strength: float = 1.0) -> None:
         self._animator.kick_off(strength)
-        self._refresh()
+        if not self._sixel_active():
+            self._refresh()
+
+    def _overlay_visible(self) -> bool:
+        if not (self._sixel_active() and self.is_mounted and self.display):
+            return False
+        try:
+            return self.screen is self.app.screen
+        except Exception:
+            return False
+
+    def schedule_overlay_redraw(self) -> None:
+        """Queue a Sixel overlay draw after Textual finishes painting this frame."""
+        if not self.is_mounted:
+            return
+        try:
+            self.call_after_refresh(self.redraw_overlay)
+        except Exception:
+            pass
+
+    def redraw_overlay(self) -> None:
+        """Write the Sixel image directly into the interior of this widget's frame."""
+        if not self._overlay_visible() or not self._sixel:
+            return
+        try:
+            region = self.content_region
+        except Exception:
+            return
+        if region.width < 3 or region.height < 3:
+            return
+        # Interior sits 1 cell inside the rounded border on all sides.
+        col = region.x + 2  # 1-based terminal column
+        row = region.y + 2  # 1-based terminal row
+        cols = region.width - 2
+        rows = region.height - 2
+        if write_raw(self.app, frame_sixel(self._sixel, col, row)):
+            self._last_overlay_region = (col, row, cols, rows)
+
+    def _write_border_overlay(self) -> None:
+        """Update only the animated rounded border cells without touching Sixel pixels."""
+        if not self._overlay_visible() or self._last_overlay_region is None:
+            return
+        try:
+            region = self.content_region
+        except Exception:
+            return
+        if region.width < 3 or region.height < 3:
+            return
+        width = self.cols + 2
+        height = self.rows + 2
+        positions = perimeter_positions(self.cols, self.rows)
+        intensities = self._animator.intensities(
+            playing=self._playing, active=self._has_track
+        )
+        base_col = region.x + 1  # 1-based terminal column of left border
+        base_row = region.y + 1  # 1-based terminal row of top border
+        cells = [
+            (
+                base_col + x,
+                base_row + y,
+                _border_glyph(x, y, width, height),
+                border_rgb(value),
+            )
+            for (x, y), value in zip(positions, intensities)
+        ]
+        write_raw(self.app, frame_border_cells(cells))
+
+    def clear_overlay(self) -> None:
+        """Clear any previously drawn Sixel pixels."""
+        region = self._last_overlay_region
+        self._last_overlay_region = None
+        if region is None:
+            return
+        col, row, cols, rows = region
+        try:
+            write_raw(self.app, clear_sixel_cells(col, row, cols, rows, _SIXEL_BG))
+        except Exception:
+            pass
 
     def _tick(self) -> None:
         now = time.monotonic()
         dt = now - self._last_tick
         self._last_tick = now
         self._animator.update(dt, playing=self._playing, active=self._has_track)
-        if self.display:
+        if not self.display:
+            return
+        if not self._sixel_active():
             self._refresh()
 
     def _refresh(self) -> None:
+        if self._use_outline_mode():
+            if (
+                self._braille_grid is not None
+                and len(self._braille_grid) == self.rows
+                and all(len(r) == self.cols for r in self._braille_grid)
+            ):
+                if (
+                    self._braille_rows_cache is not None
+                    and self._braille_rows_cache[0] == self._playing
+                ):
+                    inner_rows = self._braille_rows_cache[1]
+                else:
+                    inner_rows = render_braille_grid_rows(
+                        self._braille_grid, playing=self._playing
+                    )
+                    self._braille_rows_cache = (self._playing, inner_rows)
+                width = self.cols + 2
+                height = self.rows + 2
+                intensities = self._animator.intensities(
+                    playing=self._playing, active=self._has_track
+                )
+                pos_index = _perimeter_index(self.cols, self.rows)
+                border_styles = [_fg_style(border_rgb(v)) for v in intensities]
+                text = Text(no_wrap=True, overflow="crop")
+                for y in range(height):
+                    if y:
+                        text.append("\n")
+                    if y == 0 or y == height - 1:
+                        for x in range(width):
+                            text.append(
+                                _border_glyph(x, y, width, height),
+                                style=border_styles[pos_index[(x, y)]],
+                            )
+                        continue
+                    text.append(
+                        _border_glyph(0, y, width, height),
+                        style=border_styles[pos_index[(0, y)]],
+                    )
+                    text.append_text(inner_rows[y - 1])
+                    text.append(
+                        _border_glyph(width - 1, y, width, height),
+                        style=border_styles[pos_index[(width - 1, y)]],
+                    )
+                self.update(text)
+                return
+            self.update(
+                render_outline_cover_text(
+                    self._track_title,
+                    self._track_artist,
+                    self._animator,
+                    cols=self.cols,
+                    rows=self.rows,
+                    playing=self._playing,
+                    has_track=self._has_track,
+                    braille_grid=self._braille_grid,
+                )
+            )
+            return
         self.update(
             render_cover_text(
                 self._pixels,
@@ -392,5 +812,11 @@ class CoverArt(Static):
                 rows=self.rows,
                 playing=self._playing,
                 has_track=self._has_track,
+                blank_interior=self._sixel_active(),
             )
         )
+
+    def render(self) -> Text:
+        if self._sixel_active() and self.is_mounted:
+            self.schedule_overlay_redraw()
+        return super().render()
