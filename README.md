@@ -24,7 +24,7 @@ The installer creates `.venv`, bootstraps pip with `get-pip.py` if `python3-venv
 spot
 ```
 
-or `./.venv/bin/spot` if `~/.local/bin` is not on your `PATH`.
+or `./.venv/bin/spot` if `~/.local/bin` is not on your `PATH` (open a new terminal or run `source ~/.bashrc` after installing). `spot --help` and `spot --version` print information without starting the TUI; running plain `spot` starts it.
 
 On first run, spot opens a dedicated Brave window using its own profile (`%LOCALAPPDATA%\spot\brave-profile`, remote debugging bound to `127.0.0.1` only). Log in to Spotify there manually, then return to the terminal. spot never reads or stores your password or cookies. If Brave is already running with that profile, spot simply reconnects to it.
 

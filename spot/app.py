@@ -1461,7 +1461,26 @@ class SpotApp(App[None]):
         self._render_bars()
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    """Entry point for the ``spot`` command (runs the TUI with no arguments)."""
+    import argparse
+
+    from . import __version__
+
+    parser = argparse.ArgumentParser(
+        prog="spot",
+        description=(
+            "Terminal Spotify controller for WSL. Drives the real Spotify Web "
+            "Player in Windows Brave over CDP. Run without arguments to open "
+            "the TUI."
+        ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"spot {__version__}",
+    )
+    parser.parse_args(argv)
     SpotApp().run()
 
 
