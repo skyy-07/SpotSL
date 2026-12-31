@@ -6,7 +6,7 @@ It works with a normal **Spotify Free** account: no Spotify Web API, no API keys
 
 ## Requirements
 
-- WSL2 Ubuntu with Python 3.10+ (internet access once for `pip install`).
+- WSL2 Ubuntu with Python 3.10+ (internet access once for `pip install`; installs Textual and Pillow).
 - Windows **Brave** and **Python 3 for Windows** (from python.org, with "Add python.exe to PATH").
 - A Spotify account (Free is fine).
 
@@ -54,13 +54,22 @@ On first run, spot opens a dedicated Brave window using its own profile (`%LOCAL
 | `?` | Shortcut help |
 | `q` | Quit |
 
-Player-bar buttons, the seek bar and the volume bar are also clickable. The layout adapts as the terminal shrinks: the queue auto-hides below ~104 columns (you can still toggle it with `u`), and the sidebar narrows below ~90 columns.
+Player-bar buttons and the seek / volume bars are also clickable.
+
+### UI and animations
+
+- **Album cover with an animated outline** in the player bar: the cover is fetched from Spotify's image CDN and drawn with truecolour half-blocks. A green glow comet orbits the rounded frame while a track is playing, slows to a dim breathe when paused, and sweeps around the cover on every track change.
+- **Live equalizer** next to the now-playing title that bounces while playing and flattens when paused.
+- **Smooth progress and volume bars** with a pulsing knob; position tweens between polls and after seeking.
+- **Now-playing markers**: the current track gets a green `▶` row in search results, playlists and the queue, updated in place without losing your scroll position or highlight.
+- **Polish**: the focused panel gets a green border, loading states show a braille spinner, the status line flashes results, and the layout adapts as the terminal shrinks: the cover hides below 96 columns, the queue auto-hides below ~104 columns (you can still toggle it with `u`), the sidebar narrows below ~90 columns, and secondary controls compact below 78 columns.
 
 Every action result, including unavailable controls and errors, is shown in the status line just above the player bar.
 
 ## Project layout
 
-- `spot/app.py`, `spot/app.tcss` — Textual UI, styling and background polling/action workers.
+- `spot/app.py`, `spot/app.tcss` — Textual UI, styling, animations and background polling/action workers.
+- `spot/cover.py` — cover art download/decode (Pillow) and the animated outline widget.
 - `spot/service.py` — blocking Spotify page actions; all calls run off the UI thread.
 - `spot/selectors.py` — **every Spotify DOM selector and page snippet lives here**, so a Spotify redesign is a one-file fix.
 - `spot/parse.py`, `spot/models.py` — pure parsing/formatting and data models.

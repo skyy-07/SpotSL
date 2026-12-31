@@ -8,6 +8,7 @@ in the status line above the player bar.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from typing import Any, Awaitable, Callable
 
@@ -20,6 +21,13 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
+from .cover import (
+    COVER_COLS,
+    COVER_ROWS,
+    CoverArt,
+    load_cover_pixels,
+    mix_hex,
+)
 from .models import ActionResult, LibraryItem, PlayerState, QueueState, Track, ViewState
 from .parse import clamp
 from .service import SpotifyError, SpotifyService
@@ -43,6 +51,19 @@ STATUS_STYLES = {
     "warn": WARN,
     "error": ERROR,
 }
+
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+EQ_BARS = "▁▂▃▄▅▆▇█"
+EQ_WIDTH = 6
+ANIM_INTERVAL = 1.0 / 12.0
+
+
+def _panel_label(text: str) -> Text:
+    """Small section label with a Spotify-green accent bar."""
+    label = Text()
+    label.append("▍ ", style=GREEN_BRIGHT)
+    label.append(text, style=f"bold {MUTED}")
+    return label
 
 HELP_ITEMS = [
     ("space", "Play / pause"),
@@ -145,6 +166,24 @@ class SpotApp(App[None]):
         self._status_text = "Connecting to Brave..."
         self._tasks: set[asyncio.Task[Any]] = set()
         self._poll_task: asyncio.Task[Any] | None = None
+        # Cover art / animation state --------------------------------------
+        self._cover_url = ""
+        self._cover_task: asyncio.Task[Any] | None = None
+        self._cover_seq = 0
+        self._anim_timer: Any | None = None
+        self._view_loading = False
+        self._empty_base_text = ""
+        self._spin_time = 0.0
+        self._spin_index = 0
+        self._title_flash = 0.0
+        self._np_title_text = "Nothing playing"
+        self._np_title_shown = ""
+        self._bars_ready = False
+        self._seek_shown = 0.0
+        self._vol_shown = 0.0
+        self._anim_clock = 0.0
+        self._now_marker: tuple[str, str] = ("", "")
+        self._last_playing: bool = False
 
     # -- layout ----------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -157,7 +196,7 @@ class SpotApp(App[None]):
             yield Static("● Starting...", id="conn")
         with Horizontal(id="body"):
             with Vertical(id="sidebar", classes="panel"):
-                yield Static("YOUR LIBRARY", classes="panel-title")
+                yield Static(_panel_label("YOUR LIBRARY"), classes="panel-title")
                 yield OptionList(id="library")
                 yield Static("Loading Your Library...", id="library-empty", classes="hint")
             with Vertical(id="results-panel", classes="panel"):
@@ -172,34 +211,39 @@ class SpotApp(App[None]):
                 yield OptionList(id="results")
                 yield Static("", id="results-empty", classes="hint")
             with Vertical(id="queue-panel", classes="panel"):
-                yield Static("QUEUE", classes="panel-title")
+                yield Static(_panel_label("QUEUE"), classes="panel-title")
                 yield OptionList(id="queue")
                 yield Static("Queue is empty.", id="queue-empty", classes="hint")
         yield Static("Connecting to Brave...", id="status")
         with Vertical(id="player"):
-            with Horizontal(id="player-top"):
-                with Vertical(id="np-info"):
-                    yield Static("Nothing playing", id="np-title")
-                    yield Static("", id="np-artist")
-                yield Static("", id="np-flags")
-            with Horizontal(id="seek-row"):
-                yield Static("0:00", id="pos", classes="time")
-                yield Static("", id="seekbar")
-                yield Static("0:00", id="dur", classes="time")
-            with Horizontal(id="controls-row"):
-                yield Static("⏮", id="btn-prev", classes="ctl")
-                yield Static("▶", id="btn-play", classes="ctl primary")
-                yield Static("⏭", id="btn-next", classes="ctl")
-                yield Static("│", classes="sep")
-                yield Static("🔀", id="btn-shuffle", classes="ctl")
-                yield Static("🔁", id="btn-repeat", classes="ctl")
-                yield Static("♥", id="btn-like", classes="ctl")
-                yield Static("│", classes="sep")
-                yield Static("🔉", id="btn-mute", classes="ctl")
-                yield Static("−", id="btn-vol-down", classes="ctl small")
-                yield Static("", id="volbar")
-                yield Static("+", id="btn-vol-up", classes="ctl small")
-                yield Static("100%", id="vol-label", classes="time")
+            with Horizontal(id="player-main"):
+                yield CoverArt(COVER_COLS, COVER_ROWS, id="cover")
+                with Vertical(id="player-right"):
+                    with Horizontal(id="player-top"):
+                        with Vertical(id="np-info"):
+                            with Horizontal(id="np-title-row"):
+                                yield Static("", id="eq")
+                                yield Static("Nothing playing", id="np-title")
+                            yield Static("", id="np-artist")
+                        yield Static("", id="np-flags")
+                    with Horizontal(id="seek-row"):
+                        yield Static("0:00", id="pos", classes="time")
+                        yield Static("", id="seekbar")
+                        yield Static("0:00", id="dur", classes="time")
+                    with Horizontal(id="controls-row"):
+                        yield Static("⏮", id="btn-prev", classes="ctl")
+                        yield Static("▶", id="btn-play", classes="ctl primary")
+                        yield Static("⏭", id="btn-next", classes="ctl")
+                        yield Static("│", classes="sep")
+                        yield Static("🔀", id="btn-shuffle", classes="ctl")
+                        yield Static("🔁", id="btn-repeat", classes="ctl")
+                        yield Static("♥", id="btn-like", classes="ctl")
+                        yield Static("│", classes="sep")
+                        yield Static("🔉", id="btn-mute", classes="ctl")
+                        yield Static("−", id="btn-vol-down", classes="ctl small")
+                        yield Static("", id="volbar")
+                        yield Static("+", id="btn-vol-up", classes="ctl small")
+                        yield Static("100%", id="vol-label", classes="time")
 
     async def on_mount(self) -> None:
         self.query_one("#queue-panel").display = False
@@ -207,7 +251,9 @@ class SpotApp(App[None]):
         self._set_status("Connecting to Brave...", "info")
         self._show_view(self.view)
         self.query_one("#results", OptionList).focus()
-        self._render_bars()
+        self._apply_responsive(self.size.width)
+        self._render_bars(snap=True)
+        self._anim_timer = self.set_interval(ANIM_INTERVAL, self._anim_tick)
         self._spawn(self._bootstrap())
 
     # -- task helpers ----------------------------------------------------------
@@ -408,9 +454,15 @@ class SpotApp(App[None]):
             artist_text = state.artist or (
                 state.error if not state.logged_in else ""
             )
-        self.query_one("#np-title", Static).update(
-            Text(title_text, style=f"bold {TEXT if state.title else MUTED}")
+        self._np_title_text = title_text
+        track_changed = bool(state.title) and (
+            (state.title, state.artist, state.cover)
+            != (previous.title, previous.artist, previous.cover)
         )
+        playing_changed = state.has_track and state.playing != previous.playing
+        if track_changed:
+            self._title_flash = 1.0
+        self._paint_title()
         self.query_one("#np-artist", Static).update(Text(artist_text, style=MUTED))
 
         play_btn = self.query_one("#btn-play", Static)
@@ -443,6 +495,7 @@ class SpotApp(App[None]):
             badge.update(Text("♥ Liked" if state.liked else "", style=f"bold {GREEN_BRIGHT}"))
         else:
             badge.update("")
+        badge.set_class(state.has_track and state.liked, "-visible")
 
         # Flags chips ------------------------------------------------------------
         flags = Text()
@@ -486,36 +539,250 @@ class SpotApp(App[None]):
         self.query_one("#vol-label", Static).update(Text(vol_label, style=MUTED))
         self._render_bars()
 
-    def _paint_bar(self, widget: Static, ratio: float) -> None:
+        # Cover art + outline animation ------------------------------------------
+        try:
+            cover = self.query_one("#cover", CoverArt)
+            cover.set_playing(state.playing, state.has_track)
+            if track_changed:
+                cover.kick(1.0)
+            elif playing_changed:
+                cover.kick(0.55)
+        except Exception:
+            pass
+        if state.cover != self._cover_url:
+            self._start_cover_load(state.cover)
+        now_marker = (state.title, state.artist) if state.has_track else ("", "")
+        if now_marker != self._now_marker:
+            self._now_marker = now_marker
+            self._refresh_track_markers()
+
+    # -- title / cover / animation ------------------------------------------------
+    def _paint_title(self) -> None:
+        try:
+            widget = self.query_one("#np-title", Static)
+        except Exception:
+            return
+        has_title = bool(self.state.title)
+        flash = clamp(self._title_flash) if has_title else 0.0
+        base = TEXT if has_title else MUTED
+        color = mix_hex(GREEN_BRIGHT, base, 1.0 - flash) if flash > 0 else base
+        text = self._np_title_text
+        shown = f"{text}|{color}"
+        if shown == self._np_title_shown:
+            return
+        self._np_title_shown = shown
+        widget.update(Text(text, style=f"bold {color}"))
+
+    def _start_cover_load(self, url: str) -> None:
+        """Fetch + decode cover art off the UI thread; stale results are dropped."""
+        self._cover_seq += 1
+        token = self._cover_seq
+        old = self._cover_task
+        if old is not None and not old.done():
+            old.cancel()
+        self._cover_url = url
+        try:
+            cover = self.query_one("#cover", CoverArt)
+        except Exception:
+            return
+        if not url:
+            cover.set_pixels(None)
+            return
+
+        async def worker() -> None:
+            try:
+                pixels = await asyncio.to_thread(
+                    load_cover_pixels, url, COVER_COLS, COVER_ROWS
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.log.debug(f"cover art unavailable: {exc!r}")
+                if token == self._cover_seq and not self._stopping:
+                    try:
+                        cover.set_pixels(None)
+                    except Exception:
+                        pass
+                return
+            if token != self._cover_seq or self._stopping:
+                return
+            try:
+                cover.set_pixels(pixels)
+            except Exception:
+                pass
+
+        self._cover_task = asyncio.create_task(worker())
+
+    def _target_ratios(self) -> tuple[float, float]:
+        state = self.state
+        seek = 0.0
+        if state.has_track and state.duration_ms > 0:
+            seek = clamp(state.position_ms / state.duration_ms)
+        volume = 0.0
+        if state.volume is not None and not state.muted:
+            volume = clamp(state.volume)
+        return seek, volume
+
+    def _knob_pulse(self) -> float:
+        if not self.state.playing:
+            return 0.0
+        return 0.5 + 0.5 * math.sin(self._anim_clock * 5.0)
+
+    def _paint_bar(
+        self,
+        widget: Static,
+        ratio: float,
+        *,
+        pulse: float = 0.0,
+        active: bool = True,
+    ) -> None:
         width = widget.size.width or 0
         if width <= 1:
             width = 20
         ratio = clamp(ratio)
-        filled = int(round(ratio * width))
-        if filled <= 0:
-            widget.update(Text(" " * width, style=f"on {BAR_BG}"))
-        elif filled >= width:
-            widget.update(Text(" " * width, style=f"on {GREEN}"))
-        else:
-            text = Text(" " * filled, style=f"on {GREEN}")
-            text.append(" " * (width - filled), style=f"on {BAR_BG}")
-            widget.update(text)
+        knob = int(round(ratio * (width - 1)))
+        text = Text(no_wrap=True, overflow="crop")
+        for i in range(width):
+            if i < knob:
+                t = i / max(1, knob - 1) if knob > 1 else 0.0
+                color = mix_hex("#149c47", GREEN_BRIGHT, t)
+                if not active:
+                    color = mix_hex(color, MUTED, 0.45)
+                text.append("━", style=color)
+            elif i == knob:
+                if not active:
+                    text.append("●", style=MUTED)
+                else:
+                    color = mix_hex(GREEN_BRIGHT, "#ffffff", 0.3 + 0.5 * pulse)
+                    text.append("●", style=f"bold {color}")
+            else:
+                text.append("─", style=BAR_BG)
+        widget.update(text)
 
-    def _render_bars(self) -> None:
+    def _render_bars(self, *, snap: bool = False) -> None:
         try:
             seek_bar = self.query_one("#seekbar", Static)
             vol_bar = self.query_one("#volbar", Static)
         except Exception:
             return
+        target_seek, target_vol = self._target_ratios()
+        if snap or not self._bars_ready:
+            self._seek_shown = target_seek
+            self._vol_shown = target_vol
+            self._bars_ready = True
+        pulse = self._knob_pulse()
+        self._paint_bar(
+            seek_bar,
+            self._seek_shown,
+            pulse=pulse,
+            active=self.state.has_track,
+        )
+        self._paint_bar(
+            vol_bar,
+            self._vol_shown,
+            pulse=0.0,
+            active=bool(self.state.volume_available) and not self.state.muted,
+        )
+
+    def _eq_text(self, clock: float) -> Text:
         state = self.state
-        ratio = 0.0
-        if state.duration_ms > 0:
-            ratio = state.position_ms / state.duration_ms
-        self._paint_bar(seek_bar, ratio)
-        vratio = 0.0
-        if state.volume is not None and not state.muted:
-            vratio = state.volume
-        self._paint_bar(vol_bar, vratio)
+        if not state.has_track:
+            return Text("")
+        if not state.playing:
+            return Text(EQ_BARS[0] * EQ_WIDTH, style=DIM)
+        text = Text(no_wrap=True, overflow="crop")
+        for i in range(EQ_WIDTH):
+            wave_a = 0.5 + 0.5 * math.sin(clock * (5.2 + i * 0.9) + i * 1.7)
+            wave_b = 0.5 + 0.5 * math.sin(clock * (7.3 - i * 0.35) + i * 0.6)
+            level = clamp(0.22 + 0.78 * (0.6 * wave_a + 0.4 * wave_b))
+            glyph = EQ_BARS[min(len(EQ_BARS) - 1, int(round(level * (len(EQ_BARS) - 1))))]
+            text.append(glyph, style=f"bold {mix_hex(GREEN, GREEN_BRIGHT, level)}")
+        return text
+
+    def _refresh_track_markers(self) -> None:
+        """Update the ▶ indicator in place without resetting highlight/scroll."""
+        try:
+            results = self.query_one("#results", OptionList)
+            if results.display and self.view_tracks:
+                count = results.option_count
+                for idx, track in enumerate(self.view_tracks[:count]):
+                    results.replace_option_prompt_at_index(idx, self._track_prompt(track, idx))
+                results.refresh()
+        except Exception:
+            pass
+        try:
+            if self.queue_visible and self.queue_tracks:
+                queue = self.query_one("#queue", OptionList)
+                if queue.display:
+                    count = queue.option_count
+                    for idx, track in enumerate(self.queue_tracks[:count]):
+                        queue.replace_option_prompt_at_index(idx, self._track_prompt(track, idx))
+                    queue.refresh()
+        except Exception:
+            pass
+
+    def _anim_tick(self) -> None:
+        if self._stopping:
+            return
+        dt = ANIM_INTERVAL
+        self._anim_clock += dt
+        # Title flash on track change ------------------------------------------
+        if self._title_flash > 0:
+            self._title_flash = max(0.0, self._title_flash - dt * 2.4)
+            self._paint_title()
+        # Smooth seek / volume bars ---------------------------------------------
+        try:
+            target_seek, target_vol = self._target_ratios()
+            if not self._bars_ready:
+                self._seek_shown, self._vol_shown = target_seek, target_vol
+                self._bars_ready = True
+            else:
+                seek_factor = 1.0 - math.exp(-dt * 9.0)
+                vol_factor = 1.0 - math.exp(-dt * 16.0)
+                self._seek_shown += (target_seek - self._seek_shown) * seek_factor
+                self._vol_shown += (target_vol - self._vol_shown) * vol_factor
+                if abs(target_seek - self._seek_shown) < 0.0004:
+                    self._seek_shown = target_seek
+                if abs(target_vol - self._vol_shown) < 0.0004:
+                    self._vol_shown = target_vol
+            seek_bar = self.query_one("#seekbar", Static)
+            vol_bar = self.query_one("#volbar", Static)
+            self._paint_bar(
+                seek_bar,
+                self._seek_shown,
+                pulse=self._knob_pulse(),
+                active=self.state.has_track,
+            )
+            self._paint_bar(
+                vol_bar,
+                self._vol_shown,
+                pulse=0.0,
+                active=bool(self.state.volume_available) and not self.state.muted,
+            )
+        except Exception:
+            pass
+        # Equalizer bars ----------------------------------------------------------
+        try:
+            self.query_one("#eq", Static).update(self._eq_text(self._anim_clock))
+        except Exception:
+            pass
+        # Braille spinner while a search / playlist load is in flight ------------
+        if self._view_loading:
+            self._spin_time += dt
+            if self._spin_time >= 0.085:
+                self._spin_time = 0.0
+                self._spin_index = (self._spin_index + 1) % len(SPINNER_FRAMES)
+            try:
+                hint = self.query_one("#results-empty", Static)
+                if hint.display and self._empty_base_text:
+                    hint.update(
+                        Text(
+                            f"{SPINNER_FRAMES[self._spin_index]} {self._empty_base_text}",
+                            style=MUTED,
+                        )
+                    )
+            except Exception:
+                pass
 
     def _render_library(self) -> None:
         ol = self.query_one("#library", OptionList)
@@ -547,15 +814,24 @@ class SpotApp(App[None]):
             text.append(item.meta, style=MUTED)
         return text
 
-    @staticmethod
-    def _track_prompt(track: Track, index: int | None = None) -> Text:
-        text = Text()
+    def _is_now_playing(self, track: Track) -> bool:
+        state = self.state
+        if not state.has_track or track.title != state.title:
+            return False
+        if track.artist and state.artist:
+            return track.artist.strip().lower() == state.artist.strip().lower()
+        return True
+
+    def _track_prompt(self, track: Track, index: int | None = None) -> Text:
+        current = self._is_now_playing(track)
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append("▶ " if current else "  ", style=f"bold {GREEN_BRIGHT}")
         if index is not None:
-            text.append(f"{index + 1:>3}  ", style=DIM)
-        text.append(track.title, style=f"bold {TEXT}")
+            text.append(f"{index + 1:>3}  ", style=GREEN if current else DIM)
+        text.append(track.title, style=f"bold {GREEN_BRIGHT if current else TEXT}")
         if track.artist:
             text.append("  ·  ", style=DIM)
-            text.append(track.artist, style=MUTED)
+            text.append(track.artist, style=GREEN if current else MUTED)
         if track.kind not in ("song", ""):
             text.append(f"  [{track.kind_label}]", style=DIM)
         return text
@@ -564,6 +840,7 @@ class SpotApp(App[None]):
         ol = self.query_one("#results", OptionList)
         hint = self.query_one("#results-empty", Static)
         ol.clear_options()
+        self._empty_base_text = empty_text
         if self.view_tracks:
             options = [
                 Option(self._track_prompt(track, idx), id=f"trk{idx}")
@@ -605,7 +882,13 @@ class SpotApp(App[None]):
             hint.display = True
             hint.update(Text("Queue is empty.", style=MUTED))
 
-    def _show_view(self, view: ViewState, empty_text: str | None = None) -> None:
+    def _show_view(
+        self,
+        view: ViewState,
+        empty_text: str | None = None,
+        *,
+        loading: bool = False,
+    ) -> None:
         self.view = view
         self.view_tracks = list(view.rows)
         self.query_one("#view-title", Static).update(
@@ -624,11 +907,13 @@ class SpotApp(App[None]):
                     "Search for songs, artists or playlists, or open something "
                     "from Your Library."
                 )
+        self._view_loading = loading and not view.rows
         self._render_results(empty_text)
 
     def _show_view_error(self, title: str, message: str) -> None:
         self.view = ViewState(title=title, subtitle="", rows=[], source="")
         self.view_tracks = []
+        self._view_loading = False
         self.query_one("#view-title", Static).update(Text(title, style=f"bold {TEXT}"))
         self.query_one("#view-subtitle", Static).update(Text("", style=MUTED))
         self._render_results(f"Could not load this view: {message}", empty_kind="error")
@@ -644,6 +929,7 @@ class SpotApp(App[None]):
         self._show_view(
             ViewState(title="Search results", subtitle=f"Searching for “{q}”...", rows=[], source="search"),
             empty_text="Searching Spotify...",
+            loading=True,
         )
         self._set_status(f"Searching for “{q}”...", "info")
         self.query_one("#results", OptionList).focus()
@@ -682,6 +968,7 @@ class SpotApp(App[None]):
         self._show_view(
             ViewState(title=item.title, subtitle="Opening...", rows=[], source="playlist"),
             empty_text="Loading tracks...",
+            loading=True,
         )
         self._set_status(f"Opening {item.title}...", "info")
         self.query_one("#results", OptionList).focus()
@@ -718,6 +1005,7 @@ class SpotApp(App[None]):
         self._show_view(
             ViewState(title=track.title, subtitle="Opening...", rows=[], source="playlist"),
             empty_text="Loading tracks...",
+            loading=True,
         )
         self._set_status(f"Opening {track.title}...", "info")
         self.query_one("#results", OptionList).focus()
@@ -1063,6 +1351,10 @@ class SpotApp(App[None]):
         self._stopping = True
         if self._poll_task is not None:
             self._poll_task.cancel()
+        if self._cover_task is not None and not self._cover_task.done():
+            self._cover_task.cancel()
+        if self._anim_timer is not None:
+            self._anim_timer.stop()
         if self._spotify_queue_opened_by_us:
             try:
                 await asyncio.to_thread(self.service.set_queue_open, False)
@@ -1078,6 +1370,10 @@ class SpotApp(App[None]):
         self._stopping = True
         if self._poll_task is not None:
             self._poll_task.cancel()
+        if self._cover_task is not None and not self._cover_task.done():
+            self._cover_task.cancel()
+        if self._anim_timer is not None:
+            self._anim_timer.stop()
         for task in list(self._tasks):
             if not task.done():
                 task.cancel()
@@ -1138,15 +1434,25 @@ class SpotApp(App[None]):
             self._handle_click(widget_id, event.x)
 
     # -- resize -----------------------------------------------------------------
+    def _apply_responsive(self, width: int) -> None:
+        try:
+            self.query_one("#sidebar").set_class(width < 90, "compact")
+        except Exception:
+            pass
+        try:
+            self.query_one("#cover", CoverArt).display = width >= 96
+        except Exception:
+            pass
+        try:
+            self.query_one("#player").set_class(width < 78, "-tight")
+        except Exception:
+            pass
+
     def on_resize(self, event: events.Resize) -> None:
         if not self.is_mounted:
             return
         width = event.size.width
-        try:
-            sidebar = self.query_one("#sidebar")
-            sidebar.set_class(width < 90, "compact")
-        except Exception:
-            pass
+        self._apply_responsive(width)
         if width < 104:
             if self.queue_visible and not self._queue_pinned_narrow:
                 self._toggle_queue_visible(False)

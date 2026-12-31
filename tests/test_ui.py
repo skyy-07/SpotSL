@@ -944,3 +944,238 @@ async def test_poll_loop_updates_state_from_background() -> None:
         await pilot.pause()
         assert widget_text(app.query_one("#np-artist", Static)) == "Daft Punk"
         assert widget_text(app.query_one("#btn-play", Static)) == "▶"
+
+
+# ---------------------------------------------------------------------------
+# Cover art, animations and visual polish
+# ---------------------------------------------------------------------------
+
+
+async def test_cover_widget_renders_placeholder_and_loads_cover_art(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import spot.app as app_module
+    from spot.cover import COVER_COLS, COVER_ROWS, CoverArt
+
+    grid = [[(255, 0, 0) for _ in range(COVER_COLS)] for _ in range(COVER_ROWS * 2)]
+    calls: list[tuple[str, int, int]] = []
+
+    def fake_loader(url: str, cols: int, rows: int) -> list[list[tuple[int, int, int]]]:
+        calls.append((url, cols, rows))
+        return grid
+
+    monkeypatch.setattr(app_module, "load_cover_pixels", fake_loader)
+    service = FakeService()
+    app = SpotApp(service, poll_interval=0.05)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        cover = app.query_one("#cover", CoverArt)
+        placeholder = widget_text(cover)
+        lines = placeholder.splitlines()
+        assert len(lines) == COVER_ROWS + 2
+        assert all(len(line) == COVER_COLS + 2 for line in lines)
+        assert lines[0].startswith("╭") and lines[-1].startswith("╰")
+        assert cover.pixels is None
+        assert calls == []
+
+        def interior_styles(widget: Static) -> list[str]:
+            rendered = widget.render()
+            return [str(span.style) for span in rendered.spans if " on " in str(span.style)]
+
+        before_styles = interior_styles(cover)
+
+        # A new cover URL triggers a background load and updates the widget.
+        service.state.cover = "https://i.scdn.co/image/test-cover"
+        await wait_until(lambda: cover.pixels is not None)
+        await pilot.pause()
+        assert calls == [("https://i.scdn.co/image/test-cover", COVER_COLS, COVER_ROWS)]
+        assert cover.pixels == grid
+        after = widget_text(cover)
+        assert len(after.splitlines()) == COVER_ROWS + 2
+        assert all(len(line) == COVER_COLS + 2 for line in after.splitlines())
+        # Placeholder artwork and the decoded red grid produce different colours.
+        assert interior_styles(cover) != before_styles
+
+        # Clearing the cover returns to the placeholder without a new fetch.
+        service.state.cover = ""
+        await wait_until(lambda: cover.pixels is None)
+        assert len(calls) == 1
+
+
+async def test_stale_cover_load_does_not_overwrite_newer_cover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import spot.app as app_module
+    from spot.cover import COVER_COLS, COVER_ROWS, CoverArt
+
+    old_grid = [[(255, 0, 0) for _ in range(COVER_COLS)] for _ in range(COVER_ROWS * 2)]
+    new_grid = [[(0, 255, 0) for _ in range(COVER_COLS)] for _ in range(COVER_ROWS * 2)]
+    gate = threading.Event()
+
+    def fake_loader(url: str, cols: int, rows: int) -> list[list[tuple[int, int, int]]]:
+        if url.endswith("/old.jpg"):
+            gate.wait(timeout=3.0)
+            return old_grid
+        return new_grid
+
+    monkeypatch.setattr(app_module, "load_cover_pixels", fake_loader)
+    service = FakeService()
+    service.state.cover = ""
+    app = SpotApp(service, poll_interval=0.05)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        cover = app.query_one("#cover", CoverArt)
+        service.state.cover = "https://example.test/old.jpg"
+        await wait_until(lambda: app._cover_url.endswith("/old.jpg"))
+        await asyncio.sleep(0.08)  # let the old fetch start and block on the gate
+        service.state.cover = "https://example.test/new.jpg"
+        await wait_until(lambda: cover.pixels == new_grid)
+        gate.set()
+        await app.await_actions()
+        await asyncio.sleep(0.15)
+        assert cover.pixels == new_grid
+
+
+async def test_cover_hides_on_narrow_terminal_and_returns_when_widened() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        cover = app.query_one("#cover")
+        assert cover.display is True
+        await pilot.resize_terminal(90, 28)
+        await pilot.pause()
+        assert cover.display is False
+        await pilot.resize_terminal(70, 24)
+        await pilot.pause()
+        assert cover.display is False
+        assert app.query_one("#player").has_class("-tight")
+        await pilot.resize_terminal(120, 40)
+        await pilot.pause()
+        assert cover.display is True
+        assert not app.query_one("#player").has_class("-tight")
+
+
+async def test_now_playing_marker_updates_in_place_without_resetting_highlight() -> None:
+    service = FakeService()
+    service.search_views["mix"] = ViewState(
+        title="Search results",
+        subtitle="mix",
+        rows=[
+            Track("Track A", "Artist A", "/track/a", "song"),
+            Track("Track B", "Artist B", "/track/b", "song"),
+            Track("Track C", "Artist C", "/track/c", "song"),
+        ],
+        source="search",
+    )
+    app = SpotApp(service, poll_interval=0.05)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        await pilot.press("slash")
+        await pilot.press(*"mix")
+        await pilot.press("enter")
+        await app.await_actions()
+        await pilot.pause()
+        results = app.query_one("#results", OptionList)
+        assert results.highlighted == 0
+        results.highlighted = 2
+        await pilot.pause()
+        # Nothing is marked while the state still points at another track.
+        assert "▶" not in option_text(results.get_option_at_index(0))
+        service.state.title = "Track A"
+        service.state.artist = "Artist A"
+        await wait_until(lambda: "▶" in option_text(results.get_option_at_index(0)))
+        await pilot.pause()
+        # The marker appeared without rebuilding the list or losing highlight.
+        assert results.highlighted == 2
+        assert "▶" not in option_text(results.get_option_at_index(1))
+        assert "Track A" in option_text(results.get_option_at_index(0))
+        # Moving the now-playing marker follows the track.
+        service.state.title = "Track B"
+        service.state.artist = "Artist B"
+        await wait_until(lambda: "▶" in option_text(results.get_option_at_index(1)))
+        await pilot.pause()
+        assert "▶" not in option_text(results.get_option_at_index(0))
+        assert results.highlighted == 2
+
+
+async def test_equalizer_and_knob_animate_and_react_to_play_pause() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        await wait_until(lambda: widget_text(app.query_one("#eq", Static)).strip("▁") != "")
+        playing_eq = widget_text(app.query_one("#eq", Static))
+        assert len(playing_eq) == 6
+        assert any(ch in "▂▃▄▅▆▇█" for ch in playing_eq)
+        await wait_until(lambda: widget_text(app.query_one("#eq", Static)) != playing_eq)
+        # Bars are drawn with glyphs and a knob.
+        seek_text = widget_text(app.query_one("#seekbar", Static))
+        assert "●" in seek_text and "─" in seek_text
+        vol_text = widget_text(app.query_one("#volbar", Static))
+        assert "━" in vol_text and "●" in vol_text
+        before_knob = seek_text.index("●")
+        await pilot.press("right")
+        await app.await_actions()
+        await pilot.pause()
+        await wait_until(
+            lambda: widget_text(app.query_one("#seekbar", Static)).index("●") > before_knob
+        )
+        seek_text = widget_text(app.query_one("#seekbar", Static))
+        assert "━" in seek_text and "●" in seek_text and "─" in seek_text
+        # Pausing flattens the equalizer.
+        await pilot.press("space")
+        await app.await_actions()
+        await pilot.pause()
+        await wait_until(
+            lambda: widget_text(app.query_one("#eq", Static)) == "▁" * 6
+        )
+
+
+async def test_search_loading_spinner_animates() -> None:
+    service = FakeService()
+    gate = threading.Event()
+    service.search_gates["spinning"] = gate
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        await pilot.press("slash")
+        await pilot.press(*"spinning")
+        await pilot.press("enter")
+        await wait_until(lambda: ("search", "spinning") in service.calls)
+        await pilot.pause()
+        hint = app.query_one("#results-empty", Static)
+        base = widget_text(hint)
+        assert base.endswith("Searching Spotify...")
+        assert base[0] in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        start = app._spin_index
+        await wait_until(lambda: app._spin_index != start)
+        await pilot.pause()
+        assert widget_text(app.query_one("#results-empty", Static)) != base
+        gate.set()
+        await app.await_actions()
+        await pilot.pause()
+        results = app.query_one("#results", OptionList)
+        assert results.display is True
+        assert app._view_loading is False
+
+
+async def test_like_badge_gets_pill_style_when_liked() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        badge = app.query_one("#like-badge", Static)
+        assert not badge.has_class("-visible")
+        await pilot.press("l")
+        await app.await_actions()
+        await pilot.pause()
+        assert badge.has_class("-visible")
+        assert widget_text(badge) == "♥ Liked"
