@@ -247,23 +247,34 @@ def test_render_cover_text_blank_interior_for_sixel() -> None:
 def test_sixel_detection_and_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
     from spot.sixel import (
         clear_sixel_cells,
+        cover_protocol,
         detect_sixel_support,
         encode_sixel,
         frame_sixel,
-        parse_da1_sixel,
+        query_cell_pixel_size,
         target_pixel_size,
     )
 
-    assert parse_da1_sixel(b"\x1b[?61;4;6;7;21;22c") is True
-    assert parse_da1_sixel(b"\x1b[?62;1;2;6;22c") is False
-    assert parse_da1_sixel(b"garbage") is False
-
+    # cover_protocol() and detect_sixel_support() share one source of truth.
     monkeypatch.setenv("SPOT_COVER_PROTOCOL", "sixel")
-    assert detect_sixel_support(probe=False) is True
+    assert cover_protocol() == "sixel"
+    assert detect_sixel_support() is True
     monkeypatch.setenv("SPOT_COVER_PROTOCOL", "halfblock")
-    assert detect_sixel_support(probe=False) is False
+    assert cover_protocol() == "halfblock"
+    assert detect_sixel_support() is False
     monkeypatch.setenv("SPOT_COVER_PROTOCOL", "auto")
-    assert detect_sixel_support(probe=False) is False
+    assert cover_protocol() == "outline"
+    assert detect_sixel_support() is False
+    monkeypatch.delenv("SPOT_COVER_PROTOCOL", raising=False)
+    assert cover_protocol() == "outline"
+    assert detect_sixel_support() is False
+
+    # query_cell_pixel_size skips POSIX ioctl cleanly on win32.
+    import spot.sixel as sixel_mod
+
+    monkeypatch.setattr(sixel_mod.sys, "platform", "win32")
+    monkeypatch.setattr(sixel_mod, "_CELL_SIZE_CACHE", None)
+    assert query_cell_pixel_size() == (sixel_mod.DEFAULT_CELL_WIDTH, sixel_mod.DEFAULT_CELL_HEIGHT)
 
     assert target_pixel_size(16, 8, cell_size=(10, 20)) == (156, 156)
     assert target_pixel_size(12, 8, cell_size=(10, 20)) == (120, 120)
@@ -283,16 +294,6 @@ def test_sixel_detection_and_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
     cleared = clear_sixel_cells(4, 3, 16, 8, "#10161d")
     assert "\x1b[3;4H" in cleared
     assert "48;2;16;22;29m" in cleared
-
-    from spot.sixel import frame_border_cells
-
-    border = frame_border_cells(
-        [(3, 2, "╭", (29, 185, 84)), (4, 2, "─", (29, 185, 84))]
-    )
-    assert border.startswith("\x1b[?2026h\x1b7")
-    assert "\x1b[2;3H\x1b[38;2;29;185;84m╭" in border
-    assert "\x1b[2;4H─" in border  # same color omitted for compactness
-    assert border.endswith("\x1b[0m\x1b8\x1b[?2026l")
 
 
 def test_local_outline_art_is_deterministic_and_covers_all_motifs() -> None:

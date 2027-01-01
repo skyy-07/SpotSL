@@ -1,13 +1,13 @@
 # spot
 
-A terminal Spotify controller for **WSL Ubuntu** that drives the real Spotify Web Player in **Windows Brave** over Chrome DevTools Protocol (CDP).
+A terminal Spotify controller for **WSL Ubuntu** and **macOS** that drives the real Spotify Web Player in **Brave** over Chrome DevTools Protocol (CDP).
 
 It works with a normal **Spotify Free** account: no Spotify Web API, no API keys, no ads/limit bypasses. If Free-tier playback disallows an action (for example seeking an on-demand track), spot says so in its status line.
 
 ## Requirements
 
-- WSL2 Ubuntu with Python 3.10+ (internet access once for `pip install`; installs Textual and Pillow).
-- Windows **Brave** and **Python 3 for Windows** (from python.org, with "Add python.exe to PATH").
+- **macOS**: Python 3.10+ and **Brave Browser** installed in `/Applications`.
+- **WSL2 Ubuntu**: Python 3.10+ (internet access once for `pip install`; installs Textual and Pillow), plus Windows **Brave** and **Python 3 for Windows** (from python.org, with "Add python.exe to PATH").
 - A Spotify account (Free is fine).
 
 ## Install
@@ -26,7 +26,9 @@ spot
 
 or `./.venv/bin/spot` if `~/.local/bin` is not on your `PATH` (open a new terminal or run `source ~/.bashrc` after installing). `spot --help` and `spot --version` print information without starting the TUI; running plain `spot` starts it.
 
-On first run, spot opens a dedicated Brave window using its own profile (`%LOCALAPPDATA%\spot\brave-profile`, remote debugging bound to `127.0.0.1` only). Log in to Spotify there manually, then return to the terminal. spot never reads or stores your password or cookies. If Brave is already running with that profile, spot simply reconnects to it.
+On first run, spot opens a dedicated Brave window using its own profile (`~/Library/Application Support/spot/brave-profile` on macOS, `%LOCALAPPDATA%\spot\brave-profile` on Windows/WSL; remote debugging bound to `127.0.0.1` only). Log in to Spotify there manually, then return to the terminal. spot never reads or stores your password or cookies. If Brave is already running with that profile, spot simply reconnects to it.
+
+On macOS, if `~/.local/bin` isn't on your `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`.
 
 ## Using spot
 

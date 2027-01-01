@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import io
 import math
-import os
 import time
 import urllib.request
 from collections import OrderedDict
@@ -32,8 +31,8 @@ from .outline_art import (
 )
 from .sixel import (
     clear_sixel_cells,
+    cover_protocol,
     encode_sixel,
-    frame_border_cells,
     frame_sixel,
     is_sixel_enabled,
     write_raw,
@@ -511,16 +510,6 @@ def render_outline_cover_text(
     return text
 
 
-def cover_protocol() -> str:
-    """Return active cover rendering mode: ``outline`` (default), ``halfblock``, or ``sixel``."""
-    raw = os.environ.get("SPOT_COVER_PROTOCOL", "outline").strip().lower()
-    if raw in ("sixel", "1", "true", "on"):
-        return "sixel"
-    if raw in ("halfblock", "halfblocks", "half", "image", "pixel"):
-        return "halfblock"
-    return "outline"
-
-
 class CoverArt(Static):
     """Cover art with an animated outlined frame (``cols`` × ``rows`` cells)."""
 
@@ -693,35 +682,6 @@ class CoverArt(Static):
         rows = region.height - 2
         if write_raw(self.app, frame_sixel(self._sixel, col, row)):
             self._last_overlay_region = (col, row, cols, rows)
-
-    def _write_border_overlay(self) -> None:
-        """Update only the animated rounded border cells without touching Sixel pixels."""
-        if not self._overlay_visible() or self._last_overlay_region is None:
-            return
-        try:
-            region = self.content_region
-        except Exception:
-            return
-        if region.width < 3 or region.height < 3:
-            return
-        width = self.cols + 2
-        height = self.rows + 2
-        positions = perimeter_positions(self.cols, self.rows)
-        intensities = self._animator.intensities(
-            playing=self._playing, active=self._has_track
-        )
-        base_col = region.x + 1  # 1-based terminal column of left border
-        base_row = region.y + 1  # 1-based terminal row of top border
-        cells = [
-            (
-                base_col + x,
-                base_row + y,
-                _border_glyph(x, y, width, height),
-                border_rgb(value),
-            )
-            for (x, y), value in zip(positions, intensities)
-        ]
-        write_raw(self.app, frame_border_cells(cells))
 
     def clear_overlay(self) -> None:
         """Clear any previously drawn Sixel pixels."""
