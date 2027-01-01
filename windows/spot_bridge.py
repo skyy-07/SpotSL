@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -33,7 +34,7 @@ def _default_profile_dir() -> Path:
         return local_appdata / "spot" / "brave-profile"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "spot" / "brave-profile"
-    xdg = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+    xdg = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
     return xdg / "spot" / "brave-profile"
 
 
@@ -92,7 +93,7 @@ def find_brave() -> Path:
         )
     else:
         for name in ("brave-browser", "brave"):
-            found = __import__("shutil").which(name)
+            found = shutil.which(name)
             if found:
                 candidates.append(Path(found))
     for candidate in candidates:
@@ -102,6 +103,11 @@ def find_brave() -> Path:
         raise BridgeError(
             "Brave was not found. Install Brave Browser in /Applications or set "
             "SPOT_BRAVE_EXE to the Brave Browser executable."
+        )
+    if os.name != "nt":
+        raise BridgeError(
+            "Brave was not found. Install Brave ('brave-browser' or 'brave') or set "
+            "SPOT_BRAVE_EXE to the Brave executable."
         )
     raise BridgeError(
         "Brave was not found. Install Brave for Windows or set SPOT_BRAVE_EXE to brave.exe."

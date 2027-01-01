@@ -258,16 +258,16 @@ def test_sixel_detection_and_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
     # cover_protocol() and detect_sixel_support() share one source of truth.
     monkeypatch.setenv("SPOT_COVER_PROTOCOL", "sixel")
     assert cover_protocol() == "sixel"
-    assert detect_sixel_support(probe=False) is True
+    assert detect_sixel_support() is True
     monkeypatch.setenv("SPOT_COVER_PROTOCOL", "halfblock")
     assert cover_protocol() == "halfblock"
-    assert detect_sixel_support(probe=False) is False
+    assert detect_sixel_support() is False
     monkeypatch.setenv("SPOT_COVER_PROTOCOL", "auto")
     assert cover_protocol() == "outline"
-    assert detect_sixel_support(probe=True) is False
+    assert detect_sixel_support() is False
     monkeypatch.delenv("SPOT_COVER_PROTOCOL", raising=False)
     assert cover_protocol() == "outline"
-    assert detect_sixel_support(probe=False) is False
+    assert detect_sixel_support() is False
 
     # query_cell_pixel_size skips POSIX ioctl cleanly on win32.
     import spot.sixel as sixel_mod

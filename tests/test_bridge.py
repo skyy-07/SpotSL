@@ -98,3 +98,20 @@ def test_helper_find_brave_macos_missing_message(
     monkeypatch.setattr(Path, "is_file", fake_is_file)
     with pytest.raises(helper.BridgeError, match="Brave Browser in /Applications"):
         helper.find_brave()
+
+
+def test_helper_linux_profile_dir_and_missing_brave_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    helper = _load_helper()
+    monkeypatch.setattr(helper.os, "name", "posix")
+    monkeypatch.setattr(helper.sys, "platform", "linux")
+    monkeypatch.setattr(helper.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", "")
+    assert helper._default_profile_dir() == (
+        tmp_path / ".local" / "share" / "spot" / "brave-profile"
+    )
+    monkeypatch.delenv("SPOT_BRAVE_EXE", raising=False)
+    monkeypatch.setattr(helper.shutil, "which", lambda _name: None)
+    with pytest.raises(helper.BridgeError, match="brave-browser"):
+        helper.find_brave()

@@ -6,9 +6,9 @@ WezTerm, mlterm, Contour, or xterm with VT340).  Everything falls back cleanly
 to truecolour half-blocks when Sixel is unavailable or disabled.
 
 Environment override:
-    ``SPOT_COVER_PROTOCOL=sixel``     force Sixel rendering on
-    ``SPOT_COVER_PROTOCOL=halfblock`` force half-block rendering
-    ``SPOT_COVER_PROTOCOL=auto``      (default) probe terminal with DA1
+    ``SPOT_COVER_PROTOCOL=outline``   (default) local/cover Braille outline art
+    ``SPOT_COVER_PROTOCOL=halfblock`` truecolour half-block thumbnails
+    ``SPOT_COVER_PROTOCOL=sixel``     Sixel pixel graphics (opt-in)
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ def set_sixel_enabled(enabled: bool) -> None:
     _SIXEL_ENABLED = bool(enabled)
 
 
-def detect_sixel_support(*, probe: bool = True) -> bool:
+def detect_sixel_support() -> bool:
     """Return True when Sixel cover rendering is selected via ``SPOT_COVER_PROTOCOL``."""
     return cover_protocol() == "sixel"
 

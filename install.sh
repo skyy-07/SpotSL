@@ -68,8 +68,8 @@ if ! printf ':%s:' "$PATH" | grep -q ":$HOME/.local/bin:"; then
 fi
 echo ""
 echo "On first launch, log in to Spotify in the Brave window that opens."
-if [ "$(uname -s)" = "Darwin" ]; then
-    echo "If Brave is not in /Applications, set SPOT_BRAVE_EXE to the Brave executable."
-else
+if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
     echo "If Windows Python is not at the default location, set SPOT_WIN_PYTHON."
+else
+    echo "If Brave is not at the default location, set SPOT_BRAVE_EXE to the Brave executable."
 fi
