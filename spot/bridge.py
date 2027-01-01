@@ -1,23 +1,49 @@
-"""WSL-side transport for the Brave CDP bridge.
+"""Transport for the Brave CDP bridge (WSL→Windows or direct macOS).
 
-Windows Brave listens on 127.0.0.1:9222.  In WSL's default NAT networking
-mode that loopback port is not reachable from Linux, so the WSL process runs
-a tiny stdlib-only helper under Windows Python and exchanges JSON lines with
-it over stdin/stdout.  The helper is deployed to
-%LOCALAPPDATA%\\spot\\spot_bridge.py.
+On WSL, Windows Brave listens on 127.0.0.1:9222 inside Windows, so the Linux
+process runs the stdlib-only helper under Windows Python and exchanges JSON
+lines over stdin/stdout (deployed to %LOCALAPPDATA%\\spot\\spot_bridge.py).
+
+On macOS (or when ``SPOT_DIRECT_BRIDGE=1`` is set), there is no WSL boundary,
+so the exact same helper runs directly under the local Python interpreter.
 """
 from __future__ import annotations
 
 import json
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BRIDGE_SOURCE = REPO_ROOT / "windows" / "spot_bridge.py"
+
+
+def _is_wsl() -> bool:
+    """Return True when running inside WSL (Linux with Windows interop)."""
+    if sys.platform != "linux":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    return "microsoft" in platform.release().lower()
+
+
+def _is_direct_mode() -> bool:
+    """Return True when the bridge should run directly under local Python.
+
+    Defaults to direct mode on macOS, native Linux, and native Windows.
+    Uses WSL→Windows interop only when running inside WSL.
+    """
+    override = os.environ.get("SPOT_DIRECT_BRIDGE", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    return not _is_wsl()
 
 
 class BridgeError(RuntimeError):
@@ -88,9 +114,11 @@ class WindowsBridge:
 
     # -- process lifecycle -----------------------------------------------------
     def deploy(self) -> None:
-        """Copy the helper to Windows LocalAppData if it changed."""
+        """Copy the helper to Windows LocalAppData if changed (no-op on macOS)."""
         if not BRIDGE_SOURCE.is_file():
             raise BridgeError(f"Bridge helper is missing: {BRIDGE_SOURCE}")
+        if _is_direct_mode():
+            return
         win_dir = _windows_local_appdata()
         wsl_dir = _windows_local_appdata_wsl() / "spot"
         wsl_dir.mkdir(parents=True, exist_ok=True)
@@ -107,13 +135,31 @@ class WindowsBridge:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         self._proc = None
+        env = os.environ.copy()
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        if _is_direct_mode():
+            if not BRIDGE_SOURCE.is_file():
+                raise BridgeError(f"Bridge helper is missing: {BRIDGE_SOURCE}")
+            try:
+                self._proc = subprocess.Popen(
+                    [sys.executable, str(BRIDGE_SOURCE)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=env,
+                )
+            except OSError as exc:
+                raise BridgeError(f"Could not start the local Brave bridge: {exc}") from exc
+            return self._proc
         if self._win_dir is None or self._wsl_dir is None:
             self.deploy()
         assert self._win_dir is not None and self._wsl_dir is not None
         win_python = _windows_python()
         bridge_win_path = self._win_dir.rstrip("\\") + "\\spot\\spot_bridge.py"
-        env = os.environ.copy()
-        env.setdefault("PYTHONIOENCODING", "utf-8")
         try:
             self._proc = subprocess.Popen(
                 [win_python, bridge_win_path],

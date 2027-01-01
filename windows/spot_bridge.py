@@ -25,11 +25,22 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+def _default_profile_dir() -> Path:
+    if os.name == "nt":
+        local_appdata = Path(
+            os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+        )
+        return local_appdata / "spot" / "brave-profile"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "spot" / "brave-profile"
+    xdg = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+    return xdg / "spot" / "brave-profile"
+
+
 DEBUG_HOST = "127.0.0.1"
 DEBUG_PORT = int(os.environ.get("SPOT_CDP_PORT", "9222"))
 SPOTIFY_URL = os.environ.get("SPOT_URL", "https://open.spotify.com/")
-LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-PROFILE_DIR = Path(os.environ.get("SPOT_PROFILE_DIR", str(LOCAL_APPDATA / "spot" / "brave-profile")))
+PROFILE_DIR = Path(os.environ.get("SPOT_PROFILE_DIR", str(_default_profile_dir())))
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME = 64 * 1024 * 1024
 
@@ -51,16 +62,47 @@ def log(message: str) -> None:
 
 
 def find_brave() -> Path:
-    candidates = []
+    candidates: list[Path] = []
     if os.environ.get("SPOT_BRAVE_EXE"):
         candidates.append(Path(os.environ["SPOT_BRAVE_EXE"]))
-    for root in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), r"C:\Program Files", r"C:\Program Files (x86)"):
-        if root:
-            candidates.append(Path(root) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe")
-    candidates.append(Path(os.environ.get("LOCALAPPDATA", "")) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe")
+    if sys.platform == "darwin":
+        candidates.extend(
+            [
+                Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+                Path.home() / "Applications" / "Brave Browser.app" / "Contents" / "MacOS" / "Brave Browser",
+            ]
+        )
+    elif os.name == "nt":
+        for root in (
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+        ):
+            if root:
+                candidates.append(
+                    Path(root) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"
+                )
+        candidates.append(
+            Path(os.environ.get("LOCALAPPDATA", ""))
+            / "BraveSoftware"
+            / "Brave-Browser"
+            / "Application"
+            / "brave.exe"
+        )
+    else:
+        for name in ("brave-browser", "brave"):
+            found = __import__("shutil").which(name)
+            if found:
+                candidates.append(Path(found))
     for candidate in candidates:
         if candidate.is_file():
             return candidate
+    if sys.platform == "darwin":
+        raise BridgeError(
+            "Brave was not found. Install Brave Browser in /Applications or set "
+            "SPOT_BRAVE_EXE to the Brave Browser executable."
+        )
     raise BridgeError(
         "Brave was not found. Install Brave for Windows or set SPOT_BRAVE_EXE to brave.exe."
     )
@@ -258,8 +300,11 @@ class Bridge:
             SPOTIFY_URL,
         ]
         creationflags = 0
+        popen_kwargs: dict = {}
         if os.name == "nt":
             creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
         log(f"launching Brave ({brave}) with profile {PROFILE_DIR}")
         subprocess.Popen(
             args,
@@ -268,6 +313,7 @@ class Bridge:
             stderr=subprocess.DEVNULL,
             close_fds=True,
             creationflags=creationflags,
+            **popen_kwargs,
         )
         deadline = time.monotonic() + 25.0
         while time.monotonic() < deadline:

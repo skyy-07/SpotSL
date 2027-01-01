@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "spot-terminal"
 version = "0.1.0"
-description = "Terminal Spotify controller for WSL driving the Spotify Web Player in Brave"
+description = "Terminal Spotify controller for WSL and macOS driving the Spotify Web Player in Brave"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

@@ -12,15 +12,10 @@ Environment override:
 """
 from __future__ import annotations
 
-import fcntl
 import io
 import os
-import re
-import select
 import struct
 import sys
-import termios
-import tty
 from typing import Any
 
 # Default cell pixel dimensions when TIOCGWINSZ does not report pixel size.
@@ -28,11 +23,18 @@ from typing import Any
 DEFAULT_CELL_WIDTH = 10
 DEFAULT_CELL_HEIGHT = 20
 
-_DA1_QUERY = b"\x1b[c"
-_DA1_RESPONSE_RE = re.compile(rb"\x1b\[\?([0-9;]+)c")
-
 _SIXEL_ENABLED: bool = False
 _CELL_SIZE_CACHE: tuple[float, float] | None = None
+
+
+def cover_protocol() -> str:
+    """Return active cover rendering mode: ``outline`` (default), ``halfblock``, or ``sixel``."""
+    raw = os.environ.get("SPOT_COVER_PROTOCOL", "outline").strip().lower()
+    if raw in ("sixel", "1", "true", "on"):
+        return "sixel"
+    if raw in ("halfblock", "halfblocks", "half", "image", "pixel"):
+        return "halfblock"
+    return "outline"
 
 
 def is_sixel_enabled() -> bool:
@@ -46,78 +48,24 @@ def set_sixel_enabled(enabled: bool) -> None:
     _SIXEL_ENABLED = bool(enabled)
 
 
-def parse_da1_sixel(response: bytes) -> bool:
-    """Return True if a DA1 response advertises Sixel support (attribute 4)."""
-    match = _DA1_RESPONSE_RE.search(response)
-    if not match:
-        return False
-    params = match.group(1).split(b";")
-    return b"4" in params
-
-
-def probe_terminal_sixel(timeout: float = 0.15) -> bool:
-    """Send a DA1 query to the controlling terminal and check for Sixel.
-
-    Must be called *before* Textual takes over stdin/stdout.
-    """
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return False
-    try:
-        fd_in = sys.stdin.fileno()
-        fd_out = sys.stdout.fileno()
-        old_attrs = termios.tcgetattr(fd_in)
-    except Exception:
-        return False
-    response = bytearray()
-    try:
-        tty.setraw(fd_in)
-        os.write(fd_out, _DA1_QUERY)
-        deadline = select.select([fd_in], [], [], timeout)
-        if deadline[0]:
-            while True:
-                chunk = os.read(fd_in, 1024)
-                if not chunk:
-                    break
-                response.extend(chunk)
-                if b"c" in chunk:
-                    break
-                ready, _, _ = select.select([fd_in], [], [], 0.03)
-                if not ready:
-                    break
-    except Exception:
-        return False
-    finally:
-        try:
-            termios.tcsetattr(fd_in, termios.TCSADRAIN, old_attrs)
-        except Exception:
-            pass
-    return parse_da1_sixel(bytes(response))
-
-
 def detect_sixel_support(*, probe: bool = True) -> bool:
-    """Determine whether to use Sixel based on env override and terminal probe.
-
-    Sixel is opt-in (``SPOT_COVER_PROTOCOL=sixel``) because the default cover
-    renderer uses crisp, zero-flicker local Braille outline art.
-    """
-    override = os.environ.get("SPOT_COVER_PROTOCOL", "outline").strip().lower()
-    if override in ("sixel", "1", "true", "on"):
-        return True
-    if override in ("outline", "halfblock", "halfblocks", "half", "text", "0", "false", "off"):
-        return False
-    if not probe:
-        return False
-    return probe_terminal_sixel()
+    """Return True when Sixel cover rendering is selected via ``SPOT_COVER_PROTOCOL``."""
+    return cover_protocol() == "sixel"
 
 
 def query_cell_pixel_size(
     default: tuple[float, float] = (DEFAULT_CELL_WIDTH, DEFAULT_CELL_HEIGHT),
 ) -> tuple[float, float]:
-    """Query terminal cell pixel size via ``TIOCGWINSZ`` when available."""
+    """Query terminal cell pixel size via ``TIOCGWINSZ`` when available (POSIX only)."""
     global _CELL_SIZE_CACHE
+    if sys.platform == "win32":
+        return _CELL_SIZE_CACHE or default
     try:
         if not sys.stdout.isatty():
             return _CELL_SIZE_CACHE or default
+        import fcntl
+        import termios
+
         packed = fcntl.ioctl(
             sys.stdout.fileno(),
             termios.TIOCGWINSZ,
@@ -267,28 +215,6 @@ def frame_sixel(sixel_data: str, col: int, row: int) -> str:
     col = max(1, col)
     row = max(1, row)
     return f"\x1b[?2026h\x1b7\x1b[{row};{col}H{sixel_data}\x1b8\x1b[?2026l"
-
-
-def frame_border_cells(
-    cells: list[tuple[int, int, str, tuple[int, int, int]]],
-) -> str:
-    """Emit cursor-positioned truecolour border characters without touching interior cells.
-
-    Each item is ``(col, row, glyph, (r, g, b))`` using 1-based terminal coordinates.
-    """
-    if not cells:
-        return ""
-    parts: list[str] = ["\x1b[?2026h\x1b7"]
-    last_rgb: tuple[int, int, int] | None = None
-    for col, row, glyph, rgb in cells:
-        r, g, b = rgb
-        if rgb != last_rgb:
-            parts.append(f"\x1b[{row};{col}H\x1b[38;2;{r};{g};{b}m{glyph}")
-            last_rgb = rgb
-        else:
-            parts.append(f"\x1b[{row};{col}H{glyph}")
-    parts.append("\x1b[0m\x1b8\x1b[?2026l")
-    return "".join(parts)
 
 
 def clear_sixel_cells(col: int, row: int, cols: int, rows: int, bg: str = "#0a0f14") -> str:

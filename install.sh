@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command installer for spot (WSL Ubuntu).
+# One-command installer for spot (WSL Ubuntu and macOS).
 #
 # Creates .venv next to this script (bootstrapping pip with get-pip.py when
 # python3-venv/ensurepip is unavailable), installs spot in editable mode and
@@ -68,4 +68,8 @@ if ! printf ':%s:' "$PATH" | grep -q ":$HOME/.local/bin:"; then
 fi
 echo ""
 echo "On first launch, log in to Spotify in the Brave window that opens."
-echo "If Windows Python is not at the default location, set SPOT_WIN_PYTHON."
+if [ "$(uname -s)" = "Darwin" ]; then
+    echo "If Brave is not in /Applications, set SPOT_BRAVE_EXE to the Brave executable."
+else
+    echo "If Windows Python is not at the default location, set SPOT_WIN_PYTHON."
+fi
