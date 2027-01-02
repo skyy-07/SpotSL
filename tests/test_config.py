@@ -292,5 +292,5 @@ def test_duration_and_seek_parsers() -> None:
     assert parse_seek_seconds("90") == 90
     assert parse_seek_seconds("90s") == 90
     assert parse_seek_seconds("0:45") == 45
-    for bad in ("", "abc", "-4", "1:75"):
+    for bad in ("", "abc", "-4", "1:75", "inf", "nan"):
         assert parse_seek_seconds(bad) is None

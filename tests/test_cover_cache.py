@@ -174,3 +174,25 @@ def test_fetch_cover_bytes_respects_disable_env(
         assert fetch_cover_bytes(url) == b"fresh"
     finally:
         _clear_memory()
+
+
+def test_cover_cache_ignores_non_img_files_and_symlinks(tmp_path: Path) -> None:
+    unrelated = tmp_path / "keep.txt"
+    unrelated.write_bytes(b"important")
+    secret = tmp_path.parent / "secret.bin"
+    secret.write_bytes(b"secret")
+    link = tmp_path / "bad.img"
+    link.symlink_to(secret)
+
+    # Clear leaves non-.img files and symlinks untouched.
+    assert clear_cover_cache(directory=tmp_path) == 0
+    assert unrelated.exists()
+    assert link.is_symlink() and secret.exists()
+
+    # read_cover_cache refuses to read through a symlink at the hash path.
+    from spot.cover_cache import _cache_file
+
+    url = "https://i.scdn.co/image/symlink-test"
+    cache_path = _cache_file(url, tmp_path)
+    cache_path.symlink_to(secret)
+    assert read_cover_cache(url, directory=tmp_path) is None

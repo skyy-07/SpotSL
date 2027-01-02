@@ -215,4 +215,4 @@ def parse_seek_seconds(spec: str) -> float | None:
         value = float(text)
     except ValueError:
         return None
-    return value if value >= 0 else None
+    return value if math.isfinite(value) and value >= 0 else None

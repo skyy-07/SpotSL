@@ -20,3 +20,10 @@ def _isolate_user_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.delenv("SPOT_TERMINAL_TITLE", raising=False)
     monkeypatch.delenv("SPOT_TITLE_PROGRESS", raising=False)
     monkeypatch.delenv("SPOT_NOTIFICATIONS", raising=False)
+    # Reset module-level cover/cache defaults mutated by SpotApp.__init__.
+    from spot.cover_cache import set_default_cover_cache
+    from spot.sixel import set_default_cover_protocol, set_sixel_enabled
+
+    set_default_cover_protocol("outline")
+    set_default_cover_cache(True)
+    set_sixel_enabled(False)

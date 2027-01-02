@@ -31,14 +31,10 @@ def test_is_direct_mode_platform_and_override(monkeypatch: pytest.MonkeyPatch) -
     assert _is_direct_mode() is True
 
     monkeypatch.setattr(bridge_module.sys, "platform", "linux")
-    monkeypatch.setattr(bridge_module.platform, "release", lambda: "6.8.0-generic")
+    monkeypatch.setattr(bridge_module, "_is_wsl", lambda: False)
     assert _is_direct_mode() is True
 
-    monkeypatch.setattr(bridge_module.platform, "release", lambda: "5.15.153.1-microsoft-standard-WSL2")
-    assert _is_direct_mode() is False
-
-    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu-24.04")
-    monkeypatch.setattr(bridge_module.platform, "release", lambda: "6.8.0-generic")
+    monkeypatch.setattr(bridge_module, "_is_wsl", lambda: True)
     assert _is_direct_mode() is False
 
     monkeypatch.setenv("SPOT_DIRECT_BRIDGE", "1")

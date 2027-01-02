@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import shutil
 import subprocess
 import sys
@@ -19,17 +18,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from .awareness import is_wsl as _is_wsl
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BRIDGE_SOURCE = REPO_ROOT / "windows" / "spot_bridge.py"
-
-
-def _is_wsl() -> bool:
-    """Return True when running inside WSL (Linux with Windows interop)."""
-    if sys.platform != "linux":
-        return False
-    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
-        return True
-    return "microsoft" in platform.release().lower()
 
 
 def _is_direct_mode() -> bool:
@@ -63,14 +55,9 @@ def _run_checked(args: list[str], **kwargs: Any) -> str:
     return proc.stdout
 
 
-def _windows_local_appdata_wsl() -> Path:
-    """Return the WSL path for the Windows user's Local AppData folder."""
-    raw = _run_checked(["cmd.exe", "/c", "echo", "%LOCALAPPDATA%"]).strip().splitlines()
-    win_path = raw[0].strip() if raw else ""
-    if not win_path or "%LOCALAPPDATA%" in win_path:
-        raise BridgeError("Could not resolve the Windows LocalAppData folder.")
-    wsl_path = _run_checked(["wslpath", "-u", win_path]).strip()
-    return Path(wsl_path)
+def _wsl_path(win_path: str) -> Path:
+    """Convert a Windows path to its WSL path via ``wslpath -u``."""
+    return Path(_run_checked(["wslpath", "-u", win_path]).strip())
 
 
 def _windows_local_appdata() -> str:
@@ -120,7 +107,7 @@ class WindowsBridge:
         if _is_direct_mode():
             return
         win_dir = _windows_local_appdata()
-        wsl_dir = _windows_local_appdata_wsl() / "spot"
+        wsl_dir = _wsl_path(win_dir) / "spot"
         wsl_dir.mkdir(parents=True, exist_ok=True)
         target = wsl_dir / "spot_bridge.py"
         source_bytes = BRIDGE_SOURCE.read_bytes()
