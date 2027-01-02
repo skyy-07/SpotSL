@@ -24,6 +24,7 @@ from rich.color import Color
 from rich.style import Style
 from rich.text import Text
 
+from .cover_cache import read_cover_cache, write_cover_cache
 from .outline_art import (
     cover_bytes_to_braille_grid,
     render_braille_grid_rows,
@@ -129,6 +130,20 @@ def hi_res_cover_url(url: str) -> str:
     return url
 
 
+def _remember_memory(url: str, data: bytes) -> None:
+    global _BYTES_CACHE_TOTAL
+    old = _BYTES_CACHE.pop(url, None)
+    if old is not None:
+        _BYTES_CACHE_TOTAL -= len(old)
+    _BYTES_CACHE[url] = data
+    _BYTES_CACHE_TOTAL += len(data)
+    while _BYTES_CACHE and (
+        len(_BYTES_CACHE) > _CACHE_LIMIT or _BYTES_CACHE_TOTAL > _CACHE_MAX_BYTES
+    ):
+        _, evicted = _BYTES_CACHE.popitem(last=False)
+        _BYTES_CACHE_TOTAL -= len(evicted)
+
+
 def fetch_cover_bytes(url: str, timeout: float = _TIMEOUT) -> bytes:
     """Download (or return cached) image bytes for a cover URL."""
     if not url:
@@ -139,6 +154,10 @@ def fetch_cover_bytes(url: str, timeout: float = _TIMEOUT) -> bytes:
     if cached is not None:
         _BYTES_CACHE.move_to_end(url)
         return cached
+    disk_cached = read_cover_cache(url)
+    if disk_cached is not None:
+        _remember_memory(url, disk_cached)
+        return disk_cached
     candidates = [url]
     upgraded = hi_res_cover_url(url)
     if upgraded != url:
@@ -160,17 +179,8 @@ def fetch_cover_bytes(url: str, timeout: float = _TIMEOUT) -> bytes:
         if not data:
             last_error = CoverArtError("empty cover image")
             continue
-        global _BYTES_CACHE_TOTAL
-        old = _BYTES_CACHE.pop(url, None)
-        if old is not None:
-            _BYTES_CACHE_TOTAL -= len(old)
-        _BYTES_CACHE[url] = data
-        _BYTES_CACHE_TOTAL += len(data)
-        while _BYTES_CACHE and (
-            len(_BYTES_CACHE) > _CACHE_LIMIT or _BYTES_CACHE_TOTAL > _CACHE_MAX_BYTES
-        ):
-            _, evicted = _BYTES_CACHE.popitem(last=False)
-            _BYTES_CACHE_TOTAL -= len(evicted)
+        _remember_memory(url, data)
+        write_cover_cache(url, data)
         return data
     raise CoverArtError(f"download failed: {last_error}") from last_error
 
@@ -519,10 +529,18 @@ class CoverArt(Static):
     }
     """
 
-    def __init__(self, cols: int = COVER_COLS, rows: int = COVER_ROWS, **kwargs: object) -> None:
+    def __init__(
+        self,
+        cols: int = COVER_COLS,
+        rows: int = COVER_ROWS,
+        *,
+        animations: bool = True,
+        **kwargs: object,
+    ) -> None:
         super().__init__(**kwargs)  # type: ignore[arg-type]
         self.cols = cols
         self.rows = rows
+        self.animations = bool(animations)
         self._braille_rows_cache = None
         self._pixels: list[list[tuple[int, int, int]]] | None = None
         self._braille_grid: tuple[tuple[tuple[str, tuple[int, int, int]], ...], ...] | None = None
@@ -601,10 +619,33 @@ class CoverArt(Static):
     def on_mount(self) -> None:
         self._apply_geometry_styles()
         self._last_tick = time.monotonic()
+        if not self.animations:
+            self._animator.kick = 0.0
         self._refresh()
-        self._timer = self.set_interval(1.0 / _FRAMES_PER_SECOND, self._tick)
+        if self.animations:
+            self._timer = self.set_interval(1.0 / _FRAMES_PER_SECOND, self._tick)
         if self._sixel_active():
             self.schedule_overlay_redraw()
+
+    def set_animations(self, enabled: bool) -> None:
+        """Enable/disable the orbiting outline and its redraw timer."""
+        self.animations = bool(enabled)
+        if not self.animations:
+            timer = self._timer
+            self._timer = None
+            if timer is not None:
+                try:
+                    timer.stop()  # type: ignore[union-attr]
+                except Exception:
+                    pass
+            self._animator.kick = 0.0
+            self._animator.time = 0.0
+            self._animator.phase = 0.0
+            if self.is_mounted:
+                self._refresh()
+        elif self.is_mounted and self._timer is None:
+            self._last_tick = time.monotonic()
+            self._timer = self.set_interval(1.0 / _FRAMES_PER_SECOND, self._tick)
 
     def on_unmount(self) -> None:
         self.clear_overlay()
@@ -615,7 +656,7 @@ class CoverArt(Static):
         changed = (playing != self._playing) or (has_track != self._has_track)
         self._playing = playing
         self._has_track = has_track
-        if changed and self._sixel_active():
+        if changed and (self._sixel_active() or not self.animations):
             self._refresh()
 
     def set_pixels(
@@ -644,6 +685,8 @@ class CoverArt(Static):
             self.clear_overlay()
 
     def kick(self, strength: float = 1.0) -> None:
+        if not self.animations:
+            return
         self._animator.kick_off(strength)
         if not self._sixel_active():
             self._refresh()
@@ -696,6 +739,8 @@ class CoverArt(Static):
             pass
 
     def _tick(self) -> None:
+        if not self.animations:
+            return
         now = time.monotonic()
         dt = now - self._last_tick
         self._last_tick = now

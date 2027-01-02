@@ -106,6 +106,25 @@ Screen {
     color: #8b98a5;
 }
 
+#view-filter {
+    height: 1;
+    color: #1ed760;
+}
+
+#filter {
+    display: none;
+    height: 3;
+    margin: 0 1;
+    border: tall #24303c;
+    background: #121a22;
+    color: #f2f5f7;
+}
+
+#filter:focus {
+    border: tall #1db954;
+    background: #141f25;
+}
+
 #like-badge {
     width: auto;
     height: 1;
@@ -159,6 +178,13 @@ OptionList:focus > .option-list--option-highlighted {
     background: #1b3a2b;
     color: #ffffff;
     text-style: bold;
+}
+
+/* Banners (startup progress / playback errors) --------------------------- */
+#startup-banner, #playback-banner {
+    height: 1;
+    padding: 0 2;
+    background: #141b22;
 }
 
 /* Status line ------------------------------------------------------------ */
@@ -233,6 +259,14 @@ OptionList:focus > .option-list--option-highlighted {
     height: 2;
     content-align: right middle;
     color: #8b98a5;
+}
+
+#sleep-badge {
+    width: auto;
+    height: 2;
+    margin-right: 2;
+    content-align: right middle;
+    color: #f5c451;
 }
 
 #seek-row {
@@ -363,6 +397,96 @@ HelpScreen {
 }
 
 #help-foot {
+    height: 1;
+    margin-top: 1;
+    color: #7f8c99;
+}
+
+/* Choice modal (context actions / playlist picker) ----------------------- */
+ChoiceScreen {
+    align: center middle;
+    background: #05090d;
+}
+
+#choice-panel {
+    width: 56;
+    height: auto;
+    max-height: 80%;
+    padding: 1 2;
+    background: #111920;
+    border: round #1db954;
+}
+
+#choice-label {
+    height: 1;
+    margin-bottom: 1;
+}
+
+#choice-title {
+    height: 1;
+}
+
+#choice-subtitle {
+    height: 1;
+    margin-bottom: 1;
+}
+
+#choice-options {
+    height: auto;
+    max-height: 16;
+    background: transparent;
+    border: none;
+    padding: 0;
+}
+
+#choice-hint {
+    height: 1;
+    margin-top: 1;
+    color: #7f8c99;
+}
+
+/* Command palette --------------------------------------------------------- */
+CommandPaletteScreen {
+    align: center middle;
+    background: #05090d;
+}
+
+#palette-panel {
+    width: 72;
+    height: auto;
+    max-height: 80%;
+    padding: 1 2;
+    background: #111920;
+    border: round #1db954;
+}
+
+#palette-label {
+    height: 1;
+    margin-bottom: 1;
+}
+
+#palette-input {
+    height: 3;
+    margin-bottom: 1;
+    border: tall #24303c;
+    background: #121a22;
+    color: #f2f5f7;
+}
+
+#palette-input:focus {
+    border: tall #1db954;
+    background: #141f25;
+}
+
+#palette-options {
+    height: auto;
+    max-height: 14;
+    background: transparent;
+    border: none;
+    padding: 0;
+}
+
+#palette-hint {
     height: 1;
     margin-top: 1;
     color: #7f8c99;

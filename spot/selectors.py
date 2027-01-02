@@ -149,6 +149,57 @@ STATE_JS = r"""
   const qbtn = q('[data-testid="control-button-queue"]');
   const queuePressed = !!qbtn && qbtn.getAttribute('aria-pressed') === 'true';
 
+  // Spotify shows transient playback errors ("Can't play this right now",
+  // "Something went wrong", etc.) in alert/dialog/toast nodes.  Keep the
+  // match narrow and scoped to visible nodes so normal page copy never trips
+  // the recovery banner.
+  let playbackError = '';
+  const errorRe = /(can['’]t play[^.\n]{0,80}|couldn['’]t play[^.\n]{0,80}|unable to play[^.\n]{0,80}|playback error[^.\n]{0,80})/i;
+  const errorNodes = [...document.querySelectorAll(
+    '[role="alert"], [role="dialog"], [aria-live], [data-testid*="error"], [data-testid*="snackbar"], [data-testid*="toast"]'
+  )];
+  for (const el of errorNodes) {
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const match = (el.innerText || '').match(errorRe);
+    if (match) { playbackError = clean(match[1] || match[0]); break; }
+  }
+
+  // Read-only ad-break detection for Spotify Free desktop ads.  Signals are
+  // intentionally layered because Spotify has changed ad markup over time:
+  // the ad companion card, the tab title, and the page's PlayerAPI item type.
+  // spot never blocks, skips or suppresses ads; it only labels the break and
+  // avoids sending actions that Spotify would silently refuse.
+  let adPlaying = false;
+  const adCard = q('[data-testid="ad-companion-card"]');
+  if (adCard) {
+    const style = getComputedStyle(adCard);
+    const r = adCard.getBoundingClientRect();
+    if (style.display !== 'none' && style.visibility !== 'hidden' && r.width > 2 && r.height > 2) {
+      adPlaying = true;
+    }
+  }
+  if (
+    !adPlaying &&
+    !/^\/(track|episode)\//.test(trackHref) &&
+    /^(?:spotify\s*[•·–-]\s*)?advertisement(?:\s*[•·–-]\s*spotify)?$/i.test(clean(out.docTitle || ''))
+  ) adPlaying = true;
+  if (!adPlaying) {
+    try {
+      const api = window.PlayerAPI;
+      const pstate = api && typeof api.getState === 'function' ? api.getState() : null;
+      const item = pstate && (pstate.item || pstate.track);
+      const context = pstate && pstate.context;
+      if ((item && item.type === 'ad') || (context && context.type === 'ad')) {
+        adPlaying = true;
+      }
+    } catch (err) {
+      // PlayerAPI is not guaranteed to exist across Web Player builds.
+    }
+  }
+
   const path = out.path || '/';
   let pageKind = 'other';
   if (/^\/search(?:\/|$)/.test(path)) pageKind = 'search';
@@ -181,9 +232,21 @@ STATE_JS = r"""
     repeatMode,
     repeatAvailable,
     queueOpen: queuePressed,
+    adPlaying,
+    playbackError,
     pageKind,
   });
 })()
+"""
+
+# Lightweight no-op evaluated periodically so a backgrounded Brave tab keeps
+# producing CDP activity and does not stall auto-advance on Free accounts.
+KEEPALIVE_JS = r"""
+(() => ({
+  visibility: document.visibilityState || 'visible',
+  focused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+  title: (document.title || '').slice(0, 120),
+}))()
 """
 
 # ---------------------------------------------------------------------------
@@ -322,6 +385,34 @@ _ROW_HELPERS = r"""
       row.querySelector('button[aria-label^="Play "]') ||
       [...row.querySelectorAll('button')].find(b => /^Play\b/i.test(b.getAttribute('aria-label') || '')) ||
       null;
+  };
+  const findMoreButton = row => {
+    if (!row) return null;
+    const direct = row.querySelector('button[data-testid="more-button"]');
+    if (direct) return direct;
+    return [...row.querySelectorAll('button')].find(b => {
+      const label = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '');
+      return /more options|more-button/i.test(label);
+    }) || null;
+  };
+  const openRowMenu = row => {
+    if (!row) return {ok: false, reason: 'That row is no longer on the page'};
+    const btn = findMoreButton(row);
+    if (btn) {
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+        return {ok: false, reason: 'The row options button is disabled'};
+      }
+      btn.click();
+      return {ok: true, via: 'button'};
+    }
+    const r = row.getBoundingClientRect();
+    const x = r.left + Math.max(4, Math.min(r.width / 2, 60));
+    const y = r.top + Math.max(4, Math.min(r.height / 2, 20));
+    row.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, view: window,
+      clientX: x, clientY: y, button: 2,
+    }));
+    return {ok: true, via: 'contextmenu'};
   };
 """
 
@@ -503,7 +594,9 @@ QUEUE_STATE_JS = r"""
     }
     if (!title) continue;
     if (/^(Now playing|Next up|Next in queue)$/i.test(title)) continue;
-    rows.push({title, artist});
+    const link = row.querySelector('a[href^="/track/"], a[href^="/episode/"], a[href^="/local/"]');
+    const href = (link && link.getAttribute('href')) || '';
+    rows.push({title, artist, href});
   }
   return {pressed, rows};
 })()
@@ -527,6 +620,252 @@ def queue_first_more_js() -> str:
 """
 
 
+# Queue row actions -----------------------------------------------------------
+
+_QUEUE_ROW_HELPERS = r"""
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const queueRows = () => {
+    const qa = document.querySelector('aside[aria-label="Queue"]');
+    if (!qa) return [];
+    const out = [];
+    for (const row of qa.querySelectorAll('li[role="row"]')) {
+      let title = clean((row.querySelector('[id^="listrow-title-"]') || {}).innerText);
+      let artist = clean((row.querySelector('[id^="listrow-subtitle-"]') || {}).innerText);
+      if (!title) {
+        const lines = (row.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
+        title = lines[0] || '';
+        artist = artist || lines[1] || '';
+      }
+      if (!title || /^(Now playing|Next up|Next in queue)$/i.test(title)) continue;
+      const link = row.querySelector('a[href^="/track/"], a[href^="/episode/"], a[href^="/local/"]');
+      const href = (link && link.getAttribute('href')) || '';
+      out.push({row, title, artist, href});
+    }
+    return out;
+  };
+  const findQueueRow = (wantTitle, wantArtist, wantIndex) => {
+    const rows = queueRows();
+    if (wantIndex !== null && wantIndex >= 0 && wantIndex < rows.length) {
+      const candidate = rows[wantIndex];
+      if (candidate.title === wantTitle && (!wantArtist || !candidate.artist || candidate.artist === wantArtist)) {
+        return candidate;
+      }
+    }
+    let target = rows.find(r => r.title === wantTitle && (!wantArtist || !r.artist || r.artist === wantArtist));
+    if (!target) target = rows.find(r => r.title === wantTitle);
+    if (!target && wantIndex !== null && wantIndex >= 0 && wantIndex < rows.length) target = rows[wantIndex];
+    return target || null;
+  };
+  const findQueueMore = row => {
+    if (!row) return null;
+    const direct = row.querySelector('button[data-testid="more-button"]');
+    if (direct) return direct;
+    return [...row.querySelectorAll('button')].find(b => {
+      const label = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '');
+      return /more options|more-button/i.test(label);
+    }) || null;
+  };
+"""
+
+
+def queue_menu_js(title: str, artist: str = "", index: int | None = None) -> str:
+    """Open the context menu for a row in Spotify's Queue panel."""
+    return "(() => {" + _QUEUE_ROW_HELPERS + r"""
+  const target = findQueueRow(%s, %s, %s);
+  if (!target) return {ok: false, reason: 'That queue row is no longer on the page'};
+  const btn = findQueueMore(target.row);
+  if (btn) {
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+      return {ok: false, reason: 'The queue row options button is disabled'};
+    }
+    btn.click();
+    return {ok: true, title: target.title, via: 'button'};
+  }
+  const r = target.row.getBoundingClientRect();
+  target.row.dispatchEvent(new MouseEvent('contextmenu', {
+    bubbles: true, cancelable: true, view: window,
+    clientX: r.left + Math.max(4, Math.min(r.width / 2, 60)),
+    clientY: r.top + Math.max(4, Math.min(r.height / 2, 20)),
+    button: 2,
+  }));
+  return {ok: true, title: target.title, via: 'contextmenu'};
+})()
+""" % (
+        json.dumps(title),
+        json.dumps(artist),
+        "null" if index is None else str(int(index)),
+    )
+
+
+def queue_move_row_js(
+    title: str, artist: str = "", index: int | None = None, delta: int = -1
+) -> str:
+    """Best-effort drag reorder of a row in Spotify's Queue panel."""
+    return "(() => {" + _QUEUE_ROW_HELPERS + r"""
+  const rows = queueRows();
+  const wantIndex = %s, delta = %s;
+  const wantTitle = %s, wantArtist = %s;
+  let from = -1;
+  if (wantIndex !== null && wantIndex >= 0 && wantIndex < rows.length) {
+    const candidate = rows[wantIndex];
+    if (candidate.title === wantTitle && (!wantArtist || !candidate.artist || candidate.artist === wantArtist)) {
+      from = wantIndex;
+    }
+  }
+  if (from < 0) from = rows.findIndex(r => r.title === wantTitle && (!wantArtist || !r.artist || r.artist === wantArtist));
+  if (from < 0) from = rows.findIndex(r => r.title === wantTitle);
+  if (from < 0 && wantIndex !== null && wantIndex >= 0 && wantIndex < rows.length) from = wantIndex;
+  if (from < 0) return {ok: false, reason: 'That queue row is no longer on the page'};
+  const to = from + delta;
+  if (to < 0 || to >= rows.length) return {ok: false, reason: 'That queue row cannot be moved further'};
+  const source = rows[from].row, target = rows[to].row;
+  const sr = source.getBoundingClientRect();
+  const tr = target.getBoundingClientRect();
+  const sx = sr.left + Math.min(sr.width / 2, 80);
+  const sy = sr.top + Math.min(sr.height / 2, 20);
+  const tx = tr.left + Math.min(tr.width / 2, 80);
+  const ty = delta < 0 ? tr.top + 2 : tr.bottom - 2;
+  let dt = null;
+  try { dt = new DataTransfer(); } catch (e) { dt = null; }
+  try { if (dt) dt.setData('text/plain', rows[from].title); } catch (e) {}
+  const fire = (el, type, x, y, extra) => {
+    const init = Object.assign({
+      bubbles: true, cancelable: true, view: window,
+      clientX: x, clientY: y, button: 0, buttons: 1,
+    }, extra || {});
+    let ev;
+    if (type === 'dragstart' || type === 'dragenter' || type === 'dragover' || type === 'drop' || type === 'dragend') {
+      try { ev = new DragEvent(type, Object.assign({dataTransfer: dt}, init)); }
+      catch (e) { ev = new Event(type, {bubbles: true, cancelable: true}); }
+    } else if (type.indexOf('pointer') === 0) {
+      try {
+        ev = new PointerEvent(type, Object.assign({
+          pointerId: 1, pointerType: 'mouse', isPrimary: true,
+        }, init));
+      } catch (e) {
+        ev = new MouseEvent(type.replace('pointer', 'mouse'), init);
+      }
+    } else {
+      ev = new MouseEvent(type, init);
+    }
+    return el.dispatchEvent(ev);
+  };
+  fire(source, 'pointerdown', sx, sy);
+  fire(source, 'mousedown', sx, sy);
+  fire(source, 'dragstart', sx, sy);
+  fire(source, 'dragenter', tx, ty);
+  fire(source, 'dragover', tx, ty);
+  fire(target, 'dragenter', tx, ty);
+  fire(target, 'dragover', tx, ty);
+  fire(target, 'drop', tx, ty);
+  fire(source, 'dragend', tx, ty);
+  fire(source, 'pointerup', tx, ty, {buttons: 0});
+  fire(source, 'mouseup', tx, ty, {buttons: 0});
+  return {ok: true, from, to, title: rows[from].title};
+})()
+""" % (
+        "null" if index is None else str(int(index)),
+        json.dumps(int(delta)),
+        json.dumps(title),
+        json.dumps(artist),
+    )
+
+
+# Track context menus ---------------------------------------------------------
+
+def row_menu_js(title: str, href: str = "", index: int | None = None) -> str:
+    """Open the context menu for a row in the main tracklist/search results."""
+    return "(() => {" + _ROW_HELPERS + r"""
+  const wantTitle = %s, wantHref = %s, wantIndex = %s;
+  const rows = collectRows();
+  let target = null;
+  if (wantHref) target = rows.find(r => r.href === wantHref && r.title === wantTitle) || rows.find(r => r.href === wantHref);
+  if (!target) target = rows.find(r => r.title === wantTitle);
+  if (!target && wantIndex !== null && wantIndex >= 0 && wantIndex < rows.length) target = rows[wantIndex];
+  if (!target) return {ok: false, reason: 'That row is no longer on the page'};
+  const opened = openRowMenu(target.row);
+  if (!opened.ok) return opened;
+  return {ok: true, title: target.title, kind: target.kind, via: opened.via};
+})()
+""" % (
+        json.dumps(title),
+        json.dumps(href),
+        "null" if index is None else str(int(index)),
+    )
+
+
+def menu_click_js(pattern: str) -> str:
+    """Click a visible context-menu item whose text matches ``pattern`` (JS regex)."""
+    return r"""
+(() => {
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const re = new RegExp(%s, 'i');
+  const roots = [...document.querySelectorAll('[data-testid="context-menu"], [role="menu"]')];
+  const visible = roots.filter(root => {
+    const r = root.getBoundingClientRect();
+    const style = getComputedStyle(root);
+    return r.width > 2 && r.height > 2 && style.display !== 'none' && style.visibility !== 'hidden';
+  });
+  if (!visible.length) return {ok: false, pending: true, reason: 'Waiting for the context menu'};
+  const items = [];
+  for (const root of visible) {
+    for (const el of root.querySelectorAll('[role^="menuitem"], button')) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      items.push(el);
+    }
+  }
+  const item = items.find(el => re.test(clean(el.innerText)));
+  if (!item) return {ok: false, pending: true, reason: 'Waiting for the menu item'};
+  const label = clean(item.innerText);
+  if (item.getAttribute('aria-disabled') === 'true' || item.disabled) {
+    return {ok: false, pending: false, reason: (label || 'That action') + ' is not available right now'};
+  }
+  item.click();
+  return {ok: true, label};
+})()
+""" % json.dumps(pattern)
+
+
+def menu_hover_js(pattern: str) -> str:
+    """Hover a visible context-menu item so Spotify reveals its submenu."""
+    return r"""
+(() => {
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const re = new RegExp(%s, 'i');
+  const roots = [...document.querySelectorAll('[data-testid="context-menu"], [role="menu"]')];
+  const visible = roots.filter(root => {
+    const r = root.getBoundingClientRect();
+    return r.width > 2 && r.height > 2;
+  });
+  if (!visible.length) return {ok: false, pending: true, reason: 'Waiting for the context menu'};
+  for (const root of visible) {
+    for (const el of root.querySelectorAll('[role^="menuitem"], button')) {
+      if (!re.test(clean(el.innerText))) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const init = {
+        bubbles: true, cancelable: true, view: window,
+        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+      };
+      for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove']) {
+        try {
+          const ev = type.indexOf('pointer') === 0
+            ? new PointerEvent(type, Object.assign({pointerId: 1, pointerType: 'mouse'}, init))
+            : new MouseEvent(type, init);
+          el.dispatchEvent(ev);
+        } catch (e) {
+          el.dispatchEvent(new MouseEvent('mouseover', init));
+        }
+      }
+      return {ok: true, label: clean(el.innerText)};
+    }
+  }
+  return {ok: false, pending: true, reason: 'Waiting for the menu item'};
+})()
+""" % json.dumps(pattern)
+
+
 def menu_liked_js() -> str:
     return r"""
 (() => {
@@ -548,7 +887,7 @@ def menu_liked_js() -> str:
 
 CLOSE_MENU_JS = r"""
 (() => {
-  if (!document.querySelector('[data-testid="context-menu"]')) return false;
+  if (!document.querySelector('[data-testid="context-menu"], [role="menu"]')) return false;
   document.body.click();
   return true;
 })()

@@ -100,7 +100,15 @@ def parse_queue(raw: Any) -> tuple[bool, list[Track]]:
         title = str(entry.get("title") or "").strip()
         if not title:
             continue
-        rows.append(Track(title=title, artist=str(entry.get("artist") or "").strip(), kind="song"))
+        href = str(entry.get("href") or "").strip()
+        rows.append(
+            Track(
+                title=title,
+                artist=str(entry.get("artist") or "").strip(),
+                href=href,
+                kind="episode" if "/episode/" in href else "song",
+            )
+        )
     return open_, rows
 
 
@@ -198,4 +206,6 @@ def parse_state(raw: Any) -> PlayerState:
         repeat_label=str(raw.get("repeatLabel") or ""),
         repeat_available=_as_bool(raw.get("repeatAvailable")),
         queue_open=_as_bool(raw.get("queueOpen")),
+        ad_playing=_as_bool(raw.get("adPlaying")),
+        playback_error=str(raw.get("playbackError") or "").strip(),
     )
