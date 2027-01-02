@@ -1352,7 +1352,7 @@ class SpotApp(App[None]):
         if self.config_warnings:
             self._set_status(f"Config warning: {self.config_warnings[0]}", "warn")
         self.startup_stage = "starting"
-        self._set_startup("⏳ 1/4 Starting Brave...")
+        self._set_startup("⏳ 1/3 Starting Brave...")
         self._show_view(self.view)
         self.query_one("#results", OptionList).focus()
         self._apply_responsive(self.size.width, self.size.height)
@@ -1647,7 +1647,7 @@ class SpotApp(App[None]):
             self._set_conn("warn", "● Waiting for login")
             if self.startup_stage in ("idle", "starting", "bridge"):
                 self.startup_stage = "login"
-                self._set_startup("⏳ 3/4 Waiting for Spotify login in the Brave window...")
+                self._set_startup("⏳ 3/3 Waiting for Spotify login in the Brave window...")
             if self._status_kind in ("idle", "conn", "login", "info"):
                 self._set_status(
                     state.error or "Waiting for Spotify login in the Brave window...",
@@ -3009,14 +3009,13 @@ class SpotApp(App[None]):
             item.artist or item.kind_label,
             actions,
         )
+        def on_track_choice(action: str | None) -> None:
+            self._on_track_action(action, item, index, target)
+            if len(self.screen_stack) == 1:
+                self._redraw_main_cover_overlay()
+
         self._clear_main_cover_overlay()
-        self.push_screen(
-            screen,
-            callback=lambda action: (
-                self._redraw_main_cover_overlay(),
-                self._on_track_action(action, item, index, target),
-            ),
-        )
+        self.push_screen(screen, callback=on_track_choice)
 
     def _on_library_action(
         self, action: str | None, item: LibraryItem
@@ -3122,6 +3121,7 @@ class SpotApp(App[None]):
         )
 
         def on_choice(choice: str | None) -> None:
+            self._redraw_main_cover_overlay()
             self._focus_list(source)
             if choice is None:
                 return

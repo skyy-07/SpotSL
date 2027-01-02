@@ -278,6 +278,14 @@ def test_palette_resolve_and_split() -> None:
     assert cmd is None
 
 
+def test_fallback_single_quoted_literal_string() -> None:
+    from spot.config import _fallback_value
+
+    assert _fallback_value(r"'C:\new\path'", 1) == r"C:\new\path"
+    with pytest.raises(ValueError):
+        _fallback_value("'it's'", 1)
+
+
 def test_duration_and_seek_parsers() -> None:
     assert parse_duration_seconds("30m") == 1800
     assert parse_duration_seconds("1h") == 3600

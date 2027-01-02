@@ -220,3 +220,22 @@ def test_move_queue_row_validates_reorder_and_boundary() -> None:
     result2 = service2.move_queue_row(track, 0, -1)
     assert result2.ok is False
     assert "cannot be moved further" in result2.message
+
+
+def test_menu_click_js_exact_and_prefer_last() -> None:
+    js = S.menu_click_js("", exact="Play next", prefer_last=True)
+    assert 'const exact = "Play next";' in js
+    assert "if (true) visible.reverse();" in js
+    assert "exact !== null ? label === exact : re.test(label)" in js
+
+
+def test_reload_player_returns_early_on_login_page() -> None:
+    bridge = ScriptedBridge(
+        lambda expr: {"host": "accounts.spotify.com", "path": "/", "hasBar": False}
+        if expr == S.STATE_JS
+        else {}
+    )
+    service = SpotifyService(bridge)  # type: ignore[arg-type]
+    result = service.reload_player()
+    assert result.ok is True
+    assert "login" in result.message.lower()

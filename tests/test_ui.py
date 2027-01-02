@@ -3026,3 +3026,16 @@ async def test_cover_protocol_palette_rejects_invalid_and_respects_env(
         assert cover_protocol() == "sixel"
         assert "overrides" in widget_text(app.query_one("#status", Static))
 
+
+async def test_sleep_track_refuses_to_arm_when_idle() -> None:
+    service = FakeService()
+    service.state.title = ""
+    service.state.artist = ""
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        app._start_sleep_timer("track", label="end of track")
+        assert app._sleep_mode is None
+        assert "Nothing is playing" in widget_text(app.query_one("#status", Static))
+
