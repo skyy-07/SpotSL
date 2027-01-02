@@ -7,22 +7,12 @@ failure message so the UI can report it in the status line.
 from __future__ import annotations
 
 import os
-import platform
 import shutil
 import subprocess
 import sys
-from typing import Callable, Sequence
+from typing import Callable
 
-
-def _is_wsl() -> bool:
-    if sys.platform != "linux":
-        return False
-    try:
-        with open("/proc/version", encoding="utf-8", errors="ignore") as fh:
-            release = fh.read()
-    except OSError:
-        release = platform.release()
-    return "microsoft" in release.lower()
+from .awareness import is_wsl as _is_wsl
 
 
 _PS_CLIPBOARD = (

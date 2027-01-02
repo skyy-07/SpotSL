@@ -57,15 +57,23 @@ def _cache_file(url: str, directory: Path) -> Path:
     return directory / f"{digest}.img"
 
 
+def _is_cache_entry(entry: Path) -> bool:
+    return entry.name.endswith(".img") and not entry.is_symlink() and entry.is_file()
+
+
 def _prune(directory: Path, *, max_files: int, max_bytes: int) -> None:
     try:
-        entries = [
-            (entry, entry.stat())
-            for entry in directory.iterdir()
-            if entry.is_file() and not entry.name.endswith(".tmp")
-        ]
+        candidates = list(directory.iterdir())
     except OSError:
         return
+    entries: list[tuple[Path, os.stat_result]] = []
+    for entry in candidates:
+        if not _is_cache_entry(entry):
+            continue
+        try:
+            entries.append((entry, entry.stat()))
+        except OSError:
+            continue
     total = sum(stat.st_size for _, stat in entries)
     entries.sort(key=lambda item: getattr(item[1], "st_mtime", 0.0))
     while entries and (len(entries) > max_files or total > max_bytes):
@@ -87,6 +95,8 @@ def read_cover_cache(
         return None
     root = directory if directory is not None else cover_cache_dir(env=env)
     path = _cache_file(url, root)
+    if path.is_symlink():
+        return None
     try:
         data = path.read_bytes()
     except OSError:
@@ -154,7 +164,7 @@ def clear_cover_cache(
     except OSError:
         return 0
     for entry in entries:
-        if entry.is_file():
+        if _is_cache_entry(entry):
             try:
                 entry.unlink()
                 removed += 1

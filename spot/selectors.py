@@ -794,12 +794,15 @@ def row_menu_js(title: str, href: str = "", index: int | None = None) -> str:
     )
 
 
-def menu_click_js(pattern: str) -> str:
-    """Click a visible context-menu item whose text matches ``pattern`` (JS regex)."""
+def menu_click_js(
+    pattern: str, *, exact: str | None = None, prefer_last: bool = False
+) -> str:
+    """Click a visible context-menu item matching ``exact`` text or ``pattern`` (JS regex)."""
     return r"""
 (() => {
   const clean = s => (s || '').replace(/\s+/g, ' ').trim();
-  const re = new RegExp(%s, 'i');
+  const exact = %s;
+  const re = exact === null ? new RegExp(%s, 'i') : null;
   const roots = [...document.querySelectorAll('[data-testid="context-menu"], [role="menu"]')];
   const visible = roots.filter(root => {
     const r = root.getBoundingClientRect();
@@ -807,6 +810,7 @@ def menu_click_js(pattern: str) -> str:
     return r.width > 2 && r.height > 2 && style.display !== 'none' && style.visibility !== 'hidden';
   });
   if (!visible.length) return {ok: false, pending: true, reason: 'Waiting for the context menu'};
+  if (%s) visible.reverse();
   const items = [];
   for (const root of visible) {
     for (const el of root.querySelectorAll('[role^="menuitem"], button')) {
@@ -815,7 +819,10 @@ def menu_click_js(pattern: str) -> str:
       items.push(el);
     }
   }
-  const item = items.find(el => re.test(clean(el.innerText)));
+  const item = items.find(el => {
+    const label = clean(el.innerText);
+    return exact !== null ? label === exact : re.test(label);
+  });
   if (!item) return {ok: false, pending: true, reason: 'Waiting for the menu item'};
   const label = clean(item.innerText);
   if (item.getAttribute('aria-disabled') === 'true' || item.disabled) {
@@ -824,7 +831,11 @@ def menu_click_js(pattern: str) -> str:
   item.click();
   return {ok: true, label};
 })()
-""" % json.dumps(pattern)
+""" % (
+        "null" if exact is None else json.dumps(exact),
+        json.dumps(pattern),
+        "true" if prefer_last else "false",
+    )
 
 
 def menu_hover_js(pattern: str) -> str:

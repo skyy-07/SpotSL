@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import math
+import threading
 import time
 import urllib.request
 from collections import OrderedDict
@@ -67,6 +68,7 @@ _CACHE_LIMIT = 16
 _CACHE_MAX_BYTES = 12 * 1024 * 1024
 _BYTES_CACHE: OrderedDict[str, bytes] = OrderedDict()
 _BYTES_CACHE_TOTAL = 0
+_BYTES_CACHE_LOCK = threading.Lock()
 
 # Palette for the outline (kept in sync with spot/app.py).
 _BORDER_DIM = (34, 48, 60)
@@ -132,16 +134,17 @@ def hi_res_cover_url(url: str) -> str:
 
 def _remember_memory(url: str, data: bytes) -> None:
     global _BYTES_CACHE_TOTAL
-    old = _BYTES_CACHE.pop(url, None)
-    if old is not None:
-        _BYTES_CACHE_TOTAL -= len(old)
-    _BYTES_CACHE[url] = data
-    _BYTES_CACHE_TOTAL += len(data)
-    while _BYTES_CACHE and (
-        len(_BYTES_CACHE) > _CACHE_LIMIT or _BYTES_CACHE_TOTAL > _CACHE_MAX_BYTES
-    ):
-        _, evicted = _BYTES_CACHE.popitem(last=False)
-        _BYTES_CACHE_TOTAL -= len(evicted)
+    with _BYTES_CACHE_LOCK:
+        old = _BYTES_CACHE.pop(url, None)
+        if old is not None:
+            _BYTES_CACHE_TOTAL -= len(old)
+        _BYTES_CACHE[url] = data
+        _BYTES_CACHE_TOTAL += len(data)
+        while _BYTES_CACHE and (
+            len(_BYTES_CACHE) > _CACHE_LIMIT or _BYTES_CACHE_TOTAL > _CACHE_MAX_BYTES
+        ):
+            _, evicted = _BYTES_CACHE.popitem(last=False)
+            _BYTES_CACHE_TOTAL -= len(evicted)
 
 
 def fetch_cover_bytes(url: str, timeout: float = _TIMEOUT) -> bytes:
@@ -150,10 +153,11 @@ def fetch_cover_bytes(url: str, timeout: float = _TIMEOUT) -> bytes:
         raise CoverArtError("empty cover URL")
     if not (url.startswith("https://") or url.startswith("http://")):
         raise CoverArtError(f"unsupported cover URL: {url[:40]}")
-    cached = _BYTES_CACHE.get(url)
-    if cached is not None:
-        _BYTES_CACHE.move_to_end(url)
-        return cached
+    with _BYTES_CACHE_LOCK:
+        cached = _BYTES_CACHE.get(url)
+        if cached is not None:
+            _BYTES_CACHE.move_to_end(url)
+            return cached
     disk_cached = read_cover_cache(url)
     if disk_cached is not None:
         _remember_memory(url, disk_cached)
@@ -541,7 +545,6 @@ class CoverArt(Static):
         self.cols = cols
         self.rows = rows
         self.animations = bool(animations)
-        self._braille_rows_cache = None
         self._pixels: list[list[tuple[int, int, int]]] | None = None
         self._braille_grid: tuple[tuple[tuple[str, tuple[int, int, int]], ...], ...] | None = None
         self._braille_rows_cache: tuple[bool, list[Text]] | None = None

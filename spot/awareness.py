@@ -139,6 +139,8 @@ class TerminalTitle:
 
 
 def is_wsl(env: Mapping[str, str] | None = None) -> bool:
+    if sys.platform != "linux":
+        return False
     environ = os.environ if env is None else env
     if environ.get("WSL_DISTRO_NAME") or environ.get("WSL_INTEROP"):
         return True

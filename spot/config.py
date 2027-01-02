@@ -219,6 +219,14 @@ def _fallback_value(raw: str, lineno: int) -> Any:
         return True
     if low == "false":
         return False
+    if (
+        text[0] == "'"
+        and len(text) >= 2
+        and text[-1] == "'"
+        and not text.startswith("'''")
+        and "'" not in text[1:-1]
+    ):
+        return text[1:-1]
     if text[0] in ('"', "'"):
         try:
             value = ast.literal_eval(text)

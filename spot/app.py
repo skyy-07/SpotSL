@@ -1253,8 +1253,11 @@ class SpotApp(App[None]):
         self._last_playing: bool = False
         try:
             self.set_keymap(dict(cfg.keys))
-        except Exception:
-            pass
+        except Exception as exc:
+            try:
+                self.log.warning(f"could not apply keymap: {exc}")
+            except Exception:
+                pass
 
     # -- layout ----------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -1349,7 +1352,7 @@ class SpotApp(App[None]):
         if self.config_warnings:
             self._set_status(f"Config warning: {self.config_warnings[0]}", "warn")
         self.startup_stage = "starting"
-        self._set_startup("⏳ 1/4 Starting Brave...")
+        self._set_startup("⏳ 1/3 Starting Brave...")
         self._show_view(self.view)
         self.query_one("#results", OptionList).focus()
         self._apply_responsive(self.size.width, self.size.height)
@@ -1452,7 +1455,7 @@ class SpotApp(App[None]):
 
     async def _bootstrap(self) -> None:
         self.startup_stage = "starting"
-        self._set_startup("⏳ 1/4 Starting Brave...")
+        self._set_startup("⏳ 1/3 Starting Brave...")
         self._set_status("Starting Brave and connecting to Spotify...", "info")
         while not self._stopping:
             try:
@@ -1473,7 +1476,7 @@ class SpotApp(App[None]):
             return
         self._connected = True
         self.startup_stage = "bridge"
-        self._set_startup("⏳ 2/4 Connected to Brave — loading Spotify Web Player...")
+        self._set_startup("⏳ 2/3 Connected to Brave — loading Spotify Web Player...")
         self._set_status("Connected to Brave. Loading the Spotify Web Player...", "info")
         await self._refresh_state_once()
         if self._stopping:
@@ -1486,7 +1489,7 @@ class SpotApp(App[None]):
             self._set_startup("⚠ Offline — retrying connection to Brave...")
         else:
             self.startup_stage = "login"
-            self._set_startup("⏳ 3/4 Waiting for Spotify login in the Brave window...")
+            self._set_startup("⏳ 3/3 Waiting for Spotify login in the Brave window...")
         if self._keepalive_enabled():
             await self._keepalive_once()
             self._keepalive_task = asyncio.create_task(self._keepalive_loop())
@@ -1644,7 +1647,7 @@ class SpotApp(App[None]):
             self._set_conn("warn", "● Waiting for login")
             if self.startup_stage in ("idle", "starting", "bridge"):
                 self.startup_stage = "login"
-                self._set_startup("⏳ 3/4 Waiting for Spotify login in the Brave window...")
+                self._set_startup("⏳ 3/3 Waiting for Spotify login in the Brave window...")
             if self._status_kind in ("idle", "conn", "login", "info"):
                 self._set_status(
                     state.error or "Waiting for Spotify login in the Brave window...",
@@ -2985,9 +2988,13 @@ class SpotApp(App[None]):
                 item.meta,
                 [("open", "Open"), ("refresh_library", "Refresh Your Library")],
             )
+            self._clear_main_cover_overlay()
             self.push_screen(
                 screen,
-                callback=lambda action: self._on_library_action(action, item),
+                callback=lambda action: (
+                    self._redraw_main_cover_overlay(),
+                    self._on_library_action(action, item),
+                ),
             )
             return
         actions = self._track_context_actions(item, target)
@@ -3002,12 +3009,13 @@ class SpotApp(App[None]):
             item.artist or item.kind_label,
             actions,
         )
-        self.push_screen(
-            screen,
-            callback=lambda action: self._on_track_action(
-                action, item, index, target
-            ),
-        )
+        def on_track_choice(action: str | None) -> None:
+            self._on_track_action(action, item, index, target)
+            if len(self.screen_stack) == 1:
+                self._redraw_main_cover_overlay()
+
+        self._clear_main_cover_overlay()
+        self.push_screen(screen, callback=on_track_choice)
 
     def _on_library_action(
         self, action: str | None, item: LibraryItem
@@ -3113,6 +3121,7 @@ class SpotApp(App[None]):
         )
 
         def on_choice(choice: str | None) -> None:
+            self._redraw_main_cover_overlay()
             self._focus_list(source)
             if choice is None:
                 return
@@ -3299,37 +3308,44 @@ class SpotApp(App[None]):
     def _queue_remove_track(
         self, track: Track, base_index: int, vis_index: int | None = None
     ) -> None:
+        if getattr(self, "_queue_editing", False):
+            self._set_status("Wait for the current queue edit to finish.", "info")
+            return
         if vis_index is None:
             try:
                 vis_index = self._queue_view_indices.index(base_index)
             except ValueError:
                 vis_index = 0
+        self._queue_editing = True
         self._set_status(
             f"Removing {track.title} from the queue...", "info"
         )
 
         async def worker() -> None:
             try:
-                result = await asyncio.to_thread(
-                    self.service.remove_queue_row, track, base_index
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._set_status(
-                    f"Could not remove {track.title}: {self._friendly_error(exc)}",
-                    "error",
-                )
-                return
-            if isinstance(result, ActionResult):
-                self._set_status(result.message, "ok" if result.ok else "warn")
-                if result.ok:
-                    await self._refresh_queue_once()
-                    self._focus_queue_row(vis_index)
-            else:
-                self._set_status(
-                    f"Could not remove {track.title} from the queue.", "warn"
-                )
+                try:
+                    result = await asyncio.to_thread(
+                        self.service.remove_queue_row, track, base_index
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._set_status(
+                        f"Could not remove {track.title}: {self._friendly_error(exc)}",
+                        "error",
+                    )
+                    return
+                if isinstance(result, ActionResult):
+                    self._set_status(result.message, "ok" if result.ok else "warn")
+                    if result.ok:
+                        await self._refresh_queue_once()
+                        self._focus_queue_row(vis_index)
+                else:
+                    self._set_status(
+                        f"Could not remove {track.title} from the queue.", "warn"
+                    )
+            finally:
+                self._queue_editing = False
 
         self._spawn(worker())
 
@@ -3341,6 +3357,9 @@ class SpotApp(App[None]):
         vis_index: int | None = None,
     ) -> None:
         if not delta:
+            return
+        if getattr(self, "_queue_editing", False):
+            self._set_status("Wait for the current queue edit to finish.", "info")
             return
         if vis_index is None:
             try:
@@ -3369,40 +3388,44 @@ class SpotApp(App[None]):
         if not delta_base:
             return
         direction = "up" if delta < 0 else "down"
+        self._queue_editing = True
         self._set_status(
             f"Moving {track.title} {direction} in the queue...", "info"
         )
 
         async def worker() -> None:
             try:
-                result = await asyncio.to_thread(
-                    self.service.move_queue_row,
-                    track,
-                    base_index,
-                    delta_base,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._set_status(
-                    f"Could not move {track.title}: {self._friendly_error(exc)}",
-                    "error",
-                )
-                return
-            if isinstance(result, ActionResult):
-                self._set_status(result.message, "ok" if result.ok else "warn")
-                if result.ok:
-                    await self._refresh_queue_once()
-                    new_base = base_index + delta_base
-                    try:
-                        highlight = self._queue_view_indices.index(new_base)
-                    except ValueError:
-                        highlight = new_vis
-                    self._focus_queue_row(highlight)
-            else:
-                self._set_status(
-                    f"Could not move {track.title} in the queue.", "warn"
-                )
+                try:
+                    result = await asyncio.to_thread(
+                        self.service.move_queue_row,
+                        track,
+                        base_index,
+                        delta_base,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._set_status(
+                        f"Could not move {track.title}: {self._friendly_error(exc)}",
+                        "error",
+                    )
+                    return
+                if isinstance(result, ActionResult):
+                    self._set_status(result.message, "ok" if result.ok else "warn")
+                    if result.ok:
+                        await self._refresh_queue_once()
+                        new_base = base_index + delta_base
+                        try:
+                            highlight = self._queue_view_indices.index(new_base)
+                        except ValueError:
+                            highlight = new_vis
+                        self._focus_queue_row(highlight)
+                else:
+                    self._set_status(
+                        f"Could not move {track.title} in the queue.", "warn"
+                    )
+            finally:
+                self._queue_editing = False
 
         self._spawn(worker())
 
@@ -3552,34 +3575,40 @@ class SpotApp(App[None]):
         new_id = (state.title, state.artist, state.cover)
         if old_id == new_id:
             return
-        self._last_notified_key = new_id  # type: ignore[attr-defined]
-        try:
-            result = send_notification(state.title, state.artist)
-        except Exception:
-            return
-        if result.delivered:
-            return
-        if result.error == "no notifier found":
-            if not self._notifier_unavailable_noted:
-                self._notifier_unavailable_noted = True
+        title, artist = state.title, state.artist
+
+        async def notify_worker() -> None:
+            try:
+                result = await asyncio.to_thread(send_notification, title, artist)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            if self._stopping or result.delivered:
+                return
+            if result.error == "no notifier found":
+                if not self._notifier_unavailable_noted:
+                    self._notifier_unavailable_noted = True
+                    try:
+                        self.log.warning(
+                            "desktop notifications enabled but no notifier was found"
+                        )
+                    except Exception:
+                        pass
+                    self._set_status(
+                        "Desktop notifications unavailable: no notifier found "
+                        "(install notify-send or osascript).",
+                        "warn",
+                    )
+            else:
                 try:
                     self.log.warning(
-                        "desktop notifications enabled but no notifier was found"
+                        f"desktop notification failed ({result.notifier}): {result.error}"
                     )
                 except Exception:
                     pass
-                self._set_status(
-                    "Desktop notifications unavailable: no notifier found "
-                    "(install notify-send or osascript).",
-                    "warn",
-                )
-        else:
-            try:
-                self.log.warning(
-                    f"desktop notification failed ({result.notifier}): {result.error}"
-                )
-            except Exception:
-                pass
+
+        self._spawn(notify_worker())
 
     def _set_lyrics_auto_scroll(self, value: bool) -> None:
         self._lyrics_auto_scroll = bool(value)
@@ -4154,6 +4183,12 @@ class SpotApp(App[None]):
     def _start_sleep_timer(
         self, mode: str, *, seconds: float | None = None, label: str = ""
     ) -> None:
+        if mode == "track" and not self.state.has_track:
+            self._set_status(
+                "Nothing is playing right now — start a track before arming end-of-track sleep.",
+                "warn",
+            )
+            return
         if mode == "queue" and not self.queue_tracks:
             self._set_status(
                 "Open the queue panel (u) so spot can see the end of the queue first.",
@@ -4712,8 +4747,6 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.parse_args(argv)
     config = load_config()
-    set_default_cover_protocol(config.behavior.cover_protocol)
-    set_sixel_enabled(detect_sixel_support())
     SpotApp(config=config).run()
 
 

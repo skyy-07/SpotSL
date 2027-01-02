@@ -80,11 +80,18 @@ class SpotifyService:
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
                 try:
-                    state = parse_state(self._eval(S.STATE_JS))
+                    raw = self._eval(S.STATE_JS)
+                    state = parse_state(raw)
                 except Exception:
+                    raw = None
                     state = None
                 if isinstance(state, PlayerState) and state.logged_in:
                     return ActionResult(True, "Web Player refreshed")
+                if isinstance(raw, dict) and (
+                    "accounts.spotify.com" in str(raw.get("host") or "")
+                    or "/login" in str(raw.get("path") or "")
+                ):
+                    return ActionResult(True, "Web Player reloaded — waiting for Spotify login")
                 time.sleep(0.3)
             return ActionResult(False, "Web Player did not finish reloading")
 
@@ -668,6 +675,8 @@ class SpotifyService:
         self,
         pattern: str,
         *,
+        exact: str | None = None,
+        prefer_last: bool = False,
         timeout: float = 3.5,
         missing: str = "Spotify did not offer that action",
     ) -> dict[str, Any]:
@@ -675,7 +684,9 @@ class SpotifyService:
         last_reason = missing
         while True:
             try:
-                raw = self._eval(S.menu_click_js(pattern))
+                raw = self._eval(
+                    S.menu_click_js(pattern, exact=exact, prefer_last=prefer_last)
+                )
             except BridgeError as exc:
                 raw = None
                 last_reason = str(exc)
@@ -812,15 +823,18 @@ class SpotifyService:
                     self._eval(S.menu_hover_js(r"^Add to playlist$"))
                 except BridgeError:
                     pass
-                pattern = "^" + re.escape(name) + "$"
-                picked = self._pick_menu_item(pattern, timeout=1.2, missing="")
+                picked = self._pick_menu_item(
+                    "", exact=name, prefer_last=True, timeout=1.2, missing=""
+                )
                 if not picked.get("ok"):
                     try:
                         self._eval(S.menu_click_js(r"^Add to playlist\b"))
                     except BridgeError:
                         pass
                     picked = self._pick_menu_item(
-                        pattern,
+                        "",
+                        exact=name,
+                        prefer_last=True,
                         timeout=2.8,
                         missing=f"Spotify did not offer playlist “{name}” for that row",
                     )
@@ -877,12 +891,13 @@ class SpotifyService:
                     )
             finally:
                 self._close_menu()
-            changed = self._wait_for(
-                lambda: str((self._eval(S.LOCATION_JS) or {}).get("path") or "")
-                != before,
-                5.0,
-                0.2,
-            )
+            def path_changed() -> bool:
+                try:
+                    return str((self._eval(S.LOCATION_JS) or {}).get("path") or "") != before
+                except BridgeError:
+                    return False
+
+            changed = self._wait_for(path_changed, 5.0, 0.2)
             if not changed:
                 raise SpotifyError(f"Spotify did not open the {label} page")
             self._wait_main_ready()
