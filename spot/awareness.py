@@ -205,7 +205,16 @@ def notification_command(
             return Notifier("terminal-notifier", (exe, "-title", "spot", "-message", message))
         return None
 
-    if is_wsl(env):
+    environ = os.environ if env is None else env
+    if plat == "linux":
+        use_wsl = (
+            bool(environ.get("WSL_DISTRO_NAME") or environ.get("WSL_INTEROP"))
+            if platform is not None
+            else is_wsl(environ)
+        )
+    else:
+        use_wsl = False
+    if use_wsl:
         exe = first_available(("wsl-notify-send.exe", "notify-send", "powershell.exe"))
     else:
         exe = first_available(("notify-send",))

@@ -6,7 +6,12 @@ import pytest
 from spot import clipboard
 
 
-def test_copy_text_pipes_to_first_available_tool() -> None:
+def test_copy_text_pipes_to_first_available_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(clipboard.sys, "platform", "linux")
+    monkeypatch.setattr(clipboard.os, "name", "posix")
+    monkeypatch.setattr(clipboard, "_is_wsl", lambda: False)
     calls: list[tuple[list[str], bytes]] = []
 
     def which(name: str) -> str | None:
@@ -24,7 +29,12 @@ def test_copy_text_pipes_to_first_available_tool() -> None:
     assert calls == [(["/usr/bin/wl-copy"], b"https://open.spotify.com/track/abc")]
 
 
-def test_copy_text_falls_back_to_next_tool() -> None:
+def test_copy_text_falls_back_to_next_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(clipboard.sys, "platform", "linux")
+    monkeypatch.setattr(clipboard.os, "name", "posix")
+    monkeypatch.setattr(clipboard, "_is_wsl", lambda: False)
     calls: list[list[str]] = []
 
     def which(name: str) -> str | None:

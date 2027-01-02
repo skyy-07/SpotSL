@@ -2039,6 +2039,7 @@ async def test_context_menu_song_actions_dispatch_and_report(
             "Go to album",
             "Go to artist",
             "Copy Spotify link",
+            "Copy Artist — Title",
             "Add to / remove from Liked Songs",
         ]
         await pilot.press("escape")
@@ -2142,12 +2143,12 @@ async def test_context_menu_unavailable_action_and_non_song_rows(
         )
         assert app._status_kind == "warn"
 
-        # Artist row: only Open and Copy Spotify link.
+        # Artist row: Open, Copy Spotify link, and Copy Artist — Title.
         results.highlighted = 1
         await pilot.pause()
         await pilot.press("a")
         await pilot.pause()
-        assert _choice_labels(app) == ["Open", "Copy Spotify link"]
+        assert _choice_labels(app) == ["Open", "Copy Spotify link", "Copy Artist — Title"]
         await pilot.press("escape")
         await pilot.pause()
         assert app.focused is results

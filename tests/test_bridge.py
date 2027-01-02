@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -53,6 +54,7 @@ def test_deploy_is_noop_in_direct_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     assert client._wsl_dir is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Path cannot instantiate PosixPath on Windows")
 def test_helper_profile_dir_and_find_brave_macos(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -76,6 +78,7 @@ def test_helper_profile_dir_and_find_brave_macos(
     assert helper.find_brave() == custom
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Path cannot instantiate PosixPath on Windows")
 def test_helper_find_brave_macos_missing_message(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -96,6 +99,7 @@ def test_helper_find_brave_macos_missing_message(
         helper.find_brave()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Path cannot instantiate PosixPath on Windows")
 def test_helper_linux_profile_dir_and_missing_brave_message(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

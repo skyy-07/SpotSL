@@ -240,10 +240,11 @@ def save_session(
         fd, tmp_path = tempfile.mkstemp(
             prefix=".session-", suffix=".tmp", dir=str(file_path.parent)
         )
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
             handle.flush()
