@@ -25,6 +25,7 @@ class SpotifyService:
     def __init__(self, bridge: WindowsBridge | None = None) -> None:
         self.bridge = bridge or WindowsBridge()
         self._connected = False
+        self._focus_emulated = False
         self._control_lock = threading.RLock()
         self._log: Callable[[str], None] | None = None
 
@@ -42,6 +43,53 @@ class SpotifyService:
     def _eval(self, js: str) -> Any:
         self._ensure()
         return self.bridge.evaluate(js)
+
+    def keepalive(self) -> bool:
+        """Keep a backgrounded Web Player tab active so auto-advance keeps working.
+
+        Chromium throttles hidden tabs unless CDP keeps them focused/active.  We
+        enable focus emulation once and then evaluate a tiny page probe so CDP
+        activity continues periodically.  Best-effort: never raises.
+        """
+        try:
+            self._ensure()
+        except Exception:
+            return False
+        if not self._focus_emulated:
+            try:
+                self.bridge.call(
+                    "Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=5.0
+                )
+                self._focus_emulated = True
+            except Exception:
+                pass
+        try:
+            self._eval(S.KEEPALIVE_JS)
+            return True
+        except Exception:
+            return False
+
+    def reload_player(self) -> ActionResult:
+        """Reload the Spotify tab to recover from DOM desync / stale state."""
+        with self._control_lock:
+            try:
+                self._ensure()
+                self.bridge.call("Page.reload", {"ignoreCache": True}, timeout=20.0)
+            except Exception as exc:
+                return ActionResult(False, f"Could not refresh the Web Player: {exc}")
+            # Page.reload returns before the new document is ready; give the
+            # old context a moment, then wait for the logged-in player again.
+            time.sleep(0.5)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                try:
+                    state = parse_state(self._eval(S.STATE_JS))
+                except Exception:
+                    state = None
+                if isinstance(state, PlayerState) and state.logged_in:
+                    return ActionResult(True, "Web Player refreshed")
+                time.sleep(0.3)
+            return ActionResult(False, "Web Player did not finish reloading")
 
     @staticmethod
     def _wait_for(predicate: Callable[[], Any], timeout: float, interval: float = 0.25) -> Any:

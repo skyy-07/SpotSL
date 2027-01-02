@@ -52,6 +52,7 @@ On macOS, if `~/.local/bin` isn't on your `PATH`, add `export PATH="$HOME/.local
 | `+` / `-` | Volume up / down |
 | `m` | Mute / unmute |
 | `Tab` | Cycle focus between search, results, library and queue |
+| `Ctrl+R` | Refresh the Spotify Web Player (recover from DOM desync) |
 | `Esc` | Leave the search box, close the queue, or close help |
 | `?` | Shortcut help |
 | `q` | Quit |
@@ -68,6 +69,13 @@ Player-bar buttons and the seek / volume bars are also clickable.
 
 Every action result, including unavailable controls and errors, is shown in the status line just above the player bar.
 
+### Reliability and recovery
+
+- **Startup progress**: a banner walks through Brave startup, Web Player loading and login so a slow launch never looks frozen.
+- **Background keepalive**: spot periodically pings the Spotify tab over CDP and asks Chromium to keep emulating focus, so auto-advance does not stall when the Brave window is in the background. Disable with `SPOT_KEEPALIVE=0`.
+- **Playback-error recovery**: if Spotify shows "Can't play this right now" (or a similar alert), spot displays a warning banner and tries the next track once or twice before asking you to refresh.
+- **Refresh Web Player**: `Ctrl+R` reloads the Spotify tab and refreshes state and Your Library, handy when Spotify's SPA gets out of sync.
+
 ## Project layout
 
 - `spot/app.py`, `spot/app.tcss` — Textual UI, styling, animations and background polling/action workers.
@@ -83,7 +91,8 @@ Every action result, including unavailable controls and errors, is shown in the 
 - **Brave or Windows Python not found**: spot looks in the standard install locations. Override with environment variables in WSL, e.g. `SPOT_WIN_PYTHON` (path to `python.exe`) or `SPOT_BRAVE_EXE` (path to `brave.exe`). `SPOT_CDP_PORT` and `SPOT_PROFILE_DIR` are also supported by the Windows helper.
 - **"Waiting for Spotify login"**: finish logging in inside the Brave window spot opened; the terminal updates automatically once the player loads.
 - **"Offline - retrying"**: the Windows helper/Brave connection dropped. Check that Brave is running and retry; spot keeps retrying in the background.
-- **Spotify changed its page**: update the selector in `spot/selectors.py`; nothing else should hard-code DOM details.
+- **Spotify changed its page**: press `Ctrl+R` to reload the Web Player; if the DOM really changed, update the selector in `spot/selectors.py`; nothing else should hard-code DOM details.
+- **Auto-advance stops when Brave is in the background**: reported by some Spotify Free users. spot keeps the tab active via CDP by default; set `SPOT_KEEPALIVE=0` only if you want to opt out.
 
 ## Verify
 

@@ -149,6 +149,24 @@ STATE_JS = r"""
   const qbtn = q('[data-testid="control-button-queue"]');
   const queuePressed = !!qbtn && qbtn.getAttribute('aria-pressed') === 'true';
 
+  // Spotify shows transient playback errors ("Can't play this right now",
+  // "Something went wrong", etc.) in alert/dialog/toast nodes.  Keep the
+  // match narrow and scoped to visible nodes so normal page copy never trips
+  // the recovery banner.
+  let playbackError = '';
+  const errorRe = /(can['’]t play[^.\n]{0,80}|couldn['’]t play[^.\n]{0,80}|unable to play[^.\n]{0,80}|something went wrong[^.\n]{0,80}|playback error[^.\n]{0,80})/i;
+  const errorNodes = [...document.querySelectorAll(
+    '[role="alert"], [role="dialog"], [aria-live], [data-testid*="error"], [data-testid*="snackbar"], [data-testid*="toast"]'
+  )];
+  for (const el of errorNodes) {
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const match = (el.innerText || '').match(errorRe);
+    if (match) { playbackError = clean(match[1] || match[0]); break; }
+  }
+
   const path = out.path || '/';
   let pageKind = 'other';
   if (/^\/search(?:\/|$)/.test(path)) pageKind = 'search';
@@ -181,9 +199,20 @@ STATE_JS = r"""
     repeatMode,
     repeatAvailable,
     queueOpen: queuePressed,
+    playbackError,
     pageKind,
   });
 })()
+"""
+
+# Lightweight no-op evaluated periodically so a backgrounded Brave tab keeps
+# producing CDP activity and does not stall auto-advance on Free accounts.
+KEEPALIVE_JS = r"""
+(() => ({
+  visibility: document.visibilityState || 'visible',
+  focused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+  title: (document.title || '').slice(0, 120),
+}))()
 """
 
 # ---------------------------------------------------------------------------

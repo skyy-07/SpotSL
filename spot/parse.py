@@ -198,4 +198,5 @@ def parse_state(raw: Any) -> PlayerState:
         repeat_label=str(raw.get("repeatLabel") or ""),
         repeat_available=_as_bool(raw.get("repeatAvailable")),
         queue_open=_as_bool(raw.get("queueOpen")),
+        playback_error=str(raw.get("playbackError") or "").strip(),
     )

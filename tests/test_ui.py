@@ -123,6 +123,17 @@ class FakeService:
         self.state.queue_open = wanted
         return True
 
+    def keepalive(self) -> bool:
+        self._record("keepalive")
+        return True
+
+    def reload_player(self) -> ActionResult:
+        self._record("reload_player")
+        failure = self._fail("reload_player")
+        if failure is not None:
+            return failure
+        return ActionResult(True, "Web Player refreshed")
+
     # -- views ----------------------------------------------------------------
     def search(self, query: str) -> ViewState:
         self._record("search", query)
@@ -1166,6 +1177,100 @@ async def test_search_loading_spinner_animates() -> None:
         results = app.query_one("#results", OptionList)
         assert results.display is True
         assert app._view_loading is False
+
+
+# ---------------------------------------------------------------------------
+# Reliability: startup progress, keepalive, playback-error recovery, refresh
+# ---------------------------------------------------------------------------
+
+
+async def test_startup_progress_banner_hides_when_ready_and_keepalive_starts() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        assert app.startup_stage == "ready"
+        assert app.query_one("#startup-banner", Static).display is False
+        assert "keepalive" in service.methods()
+
+
+async def test_startup_banner_shows_waiting_for_login() -> None:
+    service = FakeService()
+    service.state = PlayerState(
+        connected=True,
+        logged_in=False,
+        error="Waiting for Spotify login in the Brave window…",
+    )
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        banner = app.query_one("#startup-banner", Static)
+        assert app.startup_stage == "login"
+        assert banner.display is True
+        assert "Waiting for Spotify login" in widget_text(banner)
+
+
+async def test_keepalive_can_be_disabled_with_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SPOT_KEEPALIVE", "0")
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        assert "keepalive" not in service.methods()
+
+
+async def test_playback_error_banner_and_auto_skip_next_track() -> None:
+    service = FakeService()
+    service.state.playback_error = "Can't play this right now"
+    app = SpotApp(service, poll_interval=0.05)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        banner = app.query_one("#playback-banner", Static)
+        assert banner.display is True
+        assert "Can't play this right now" in widget_text(banner)
+        await wait_until(lambda: service.methods().count("next_track") >= 1)
+        await pilot.pause()
+        # A persistent error retries at most twice, so it cannot loop forever.
+        await asyncio.sleep(0.25)
+        await pilot.pause()
+        assert service.methods().count("next_track") == 2
+        # Once the page stops reporting the error the banner disappears.
+        service.state.playback_error = ""
+        await wait_until(lambda: app.query_one("#playback-banner", Static).display is False)
+        assert app._playback_error_retries == 0
+
+
+async def test_refresh_player_command_reloads_and_refreshes_library() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        await pilot.press("ctrl+r")
+        await app.await_actions()
+        await pilot.pause()
+        assert "reload_player" in service.methods()
+        assert widget_text(app.query_one("#status", Static)) == "Web Player refreshed"
+        assert app._status_kind == "ok"
+        assert service.methods().count("get_library") >= 2
+
+
+async def test_refresh_player_failure_is_reported() -> None:
+    service = FakeService()
+    service.failures["reload_player"] = ActionResult(False, "Web Player did not finish reloading")
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        await pilot.press("ctrl+r")
+        await app.await_actions()
+        await pilot.pause()
+        assert "did not finish reloading" in widget_text(app.query_one("#status", Static))
+        assert app._status_kind == "warn"
 
 
 async def test_like_badge_gets_pill_style_when_liked() -> None:

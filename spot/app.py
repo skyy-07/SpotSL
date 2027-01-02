@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import time
 from typing import Any, Awaitable, Callable
 
@@ -91,6 +92,7 @@ HELP_ITEMS = [
     ("+ / -", "Volume up / down"),
     ("m", "Mute / unmute"),
     ("Tab", "Cycle focus between search, results, library and queue"),
+    ("Ctrl+R", "Refresh the Spotify Web Player (recover from DOM desync)"),
     ("Esc", "Leave the search box, close the queue, or close this help"),
     ("q", "Quit spot"),
 ]
@@ -684,6 +686,7 @@ class SpotApp(App[None]):
         Binding("c", "cover", "Cover", show=True),
         Binding("y", "lyrics", "Lyrics", show=True),
         Binding("question_mark", "help", "Help", show=True),
+        Binding("ctrl+r", "refresh_player", "Refresh", show=False),
         Binding("q", "quit_app", "Quit", show=True),
         Binding("escape", "escape", "Back", show=False),
     ]
@@ -694,11 +697,13 @@ class SpotApp(App[None]):
         *,
         poll_interval: float = 1.0,
         connect_retry: float = 2.0,
+        keepalive_interval: float = 15.0,
     ) -> None:
         super().__init__()
         self.service = service if service is not None else SpotifyService()
         self.poll_interval = poll_interval
         self.connect_retry = connect_retry
+        self.keepalive_interval = keepalive_interval
         self.state = PlayerState()
         self.library_items: list[LibraryItem] = []
         self.view = ViewState(
@@ -714,6 +719,11 @@ class SpotApp(App[None]):
         self._connected = False
         self._stopping = False
         self._view_seq = 0
+        self._refreshing_player = False
+        self.startup_stage = "idle"
+        self._playback_error_key: tuple[str, str, str] = ("", "", "")
+        self._playback_error_retries = 0
+        self._keepalive_task: asyncio.Task[Any] | None = None
         self._last_logged_in_at = 0.0
         self._library_loaded = False
         self._library_loading = False
@@ -753,6 +763,8 @@ class SpotApp(App[None]):
                 id="search",
             )
             yield Static("● Starting...", id="conn")
+        yield Static("", id="startup-banner")
+        yield Static("", id="playback-banner")
         with Horizontal(id="body"):
             with Vertical(id="sidebar", classes="panel"):
                 yield Static(_panel_label("YOUR LIBRARY"), classes="panel-title")
@@ -806,8 +818,11 @@ class SpotApp(App[None]):
 
     async def on_mount(self) -> None:
         self.query_one("#queue-panel").display = False
+        self.query_one("#playback-banner").display = False
         self._set_conn("warn", "● Starting...")
         self._set_status("Connecting to Brave...", "info")
+        self.startup_stage = "starting"
+        self._set_startup("⏳ 1/4 Starting Brave...")
         self._show_view(self.view)
         self.query_one("#results", OptionList).focus()
         self._apply_responsive(self.size.width, self.size.height)
@@ -856,13 +871,53 @@ class SpotApp(App[None]):
         return message or exc.__class__.__name__
 
     # -- connection / polling --------------------------------------------------
+    @staticmethod
+    def _keepalive_enabled() -> bool:
+        raw = os.environ.get("SPOT_KEEPALIVE", "").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
+    def _set_startup(self, text: str | None) -> None:
+        try:
+            widget = self.query_one("#startup-banner", Static)
+            if text is None:
+                widget.display = False
+                widget.update("")
+            else:
+                widget.update(Text(text, style=WARN))
+                widget.display = True
+        except Exception:
+            pass
+
+    async def _keepalive_once(self) -> None:
+        try:
+            await asyncio.to_thread(self.service.keepalive)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _keepalive_loop(self) -> None:
+        while not self._stopping:
+            try:
+                await asyncio.sleep(self.keepalive_interval)
+            except asyncio.CancelledError:
+                return
+            if self._stopping:
+                return
+            await self._keepalive_once()
+
     async def _bootstrap(self) -> None:
+        self.startup_stage = "starting"
+        self._set_startup("⏳ 1/4 Starting Brave...")
+        self._set_status("Starting Brave and connecting to Spotify...", "info")
         while not self._stopping:
             try:
                 await asyncio.to_thread(self.service.connect)
             except Exception as exc:
                 self._connected = False
                 self._set_conn("error", "● Offline - retrying")
+                self.startup_stage = "offline"
+                self._set_startup("⏳ Waiting for Brave to start...")
                 self._set_status(
                     f"Could not start Brave bridge: {self._friendly_error(exc)}. Retrying...",
                     "error",
@@ -873,7 +928,21 @@ class SpotApp(App[None]):
         if self._stopping:
             return
         self._connected = True
+        self.startup_stage = "bridge"
+        self._set_startup("⏳ 2/4 Connected to Brave — loading Spotify Web Player...")
+        self._set_status("Connected to Brave. Loading the Spotify Web Player...", "info")
         await self._refresh_state_once()
+        if self._stopping:
+            return
+        if self.state.logged_in:
+            self.startup_stage = "ready"
+            self._set_startup(None)
+        else:
+            self.startup_stage = "login"
+            self._set_startup("⏳ 3/4 Waiting for Spotify login in the Brave window...")
+        if self._keepalive_enabled():
+            await self._keepalive_once()
+            self._keepalive_task = asyncio.create_task(self._keepalive_loop())
         if self.state.logged_in:
             self._spawn(self._refresh_library())
         self._poll_task = asyncio.create_task(self._poll_loop())
@@ -987,9 +1056,13 @@ class SpotApp(App[None]):
 
         previous = self.state
         self.state = state
+        self._handle_playback_error(state)
         if state.logged_in:
             self._last_logged_in_at = now
             self._set_conn("ok", "● Connected")
+            self.startup_stage = "ready"
+            if self.query_one("#startup-banner", Static).display:
+                self._set_startup(None)
             if not previous.logged_in:
                 if self._status_kind in ("idle", "conn", "login", "info"):
                     self._set_status(
@@ -998,6 +1071,9 @@ class SpotApp(App[None]):
                 self._invalidate_library()
         else:
             self._set_conn("warn", "● Waiting for login")
+            if self.startup_stage in ("idle", "starting", "bridge"):
+                self.startup_stage = "login"
+                self._set_startup("⏳ 3/4 Waiting for Spotify login in the Brave window...")
             if self._status_kind in ("idle", "conn", "login", "info"):
                 self._set_status(
                     state.error or "Waiting for Spotify login in the Brave window...",
@@ -1125,6 +1201,63 @@ class SpotApp(App[None]):
                 self._lyrics_screen.apply_state(state)
             except Exception:
                 pass
+
+    # -- Web Player error recovery -----------------------------------------------
+    def _set_playback_banner(self, message: str | None) -> None:
+        try:
+            banner = self.query_one("#playback-banner", Static)
+            if not message:
+                banner.display = False
+                banner.update("")
+            else:
+                banner.update(Text(message, style=f"bold {ERROR}"))
+                banner.display = True
+        except Exception:
+            pass
+
+    def _handle_playback_error(self, state: PlayerState) -> None:
+        error = state.playback_error.strip()
+        if not error:
+            self._set_playback_banner(None)
+            self._playback_error_key = ("", "", "")
+            self._playback_error_retries = 0
+            return
+        self._set_playback_banner(f"⚠ Spotify playback error: {error}")
+        key = (state.title, state.artist, error)
+        if key == self._playback_error_key:
+            return
+        self._playback_error_key = key
+        if self._playback_error_retries >= 2:
+            self._set_status(
+                f"Spotify playback error: {error}. Press Ctrl+R to refresh the Web Player.",
+                "warn",
+            )
+            return
+        self._playback_error_retries += 1
+        self._set_status(
+            f"Spotify said “{error}”. Trying the next track...", "warn"
+        )
+        self._spawn(self._recover_playback_error())
+
+    async def _recover_playback_error(self) -> None:
+        try:
+            result = await asyncio.to_thread(self.service.next_track)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._set_status(
+                f"Could not skip past the playback error: {self._friendly_error(exc)}",
+                "error",
+            )
+            return
+        if isinstance(result, ActionResult):
+            if result.ok:
+                self._set_status("Skipped to the next track after a playback error.", "ok")
+                await self._refresh_state_once()
+            else:
+                self._set_status(result.message, "warn")
+        else:
+            await self._refresh_state_once()
 
     # -- title / cover / animation ------------------------------------------------
     def _paint_title(self) -> None:
@@ -1862,6 +1995,40 @@ class SpotApp(App[None]):
         self._clear_main_cover_overlay()
         self.push_screen(HelpScreen(), callback=lambda _r=None: self._redraw_main_cover_overlay())
 
+    def action_refresh_player(self) -> None:
+        if self._refreshing_player:
+            return
+        self._refreshing_player = True
+        self._set_status("Refreshing the Spotify Web Player...", "info")
+
+        async def worker() -> None:
+            try:
+                result = await asyncio.to_thread(self.service.reload_player)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._set_status(
+                    f"Refresh failed: {self._friendly_error(exc)}", "error"
+                )
+                return
+            finally:
+                self._refreshing_player = False
+            if isinstance(result, ActionResult):
+                self._set_status(result.message, "ok" if result.ok else "warn")
+                if result.ok:
+                    self._invalidate_library()
+                    await self._refresh_state_once()
+                    if self.state.logged_in:
+                        self._spawn(self._refresh_library())
+            elif result:
+                self._invalidate_library()
+                await self._refresh_state_once()
+                self._set_status("Web Player refreshed.", "ok")
+            else:
+                self._set_status("Could not refresh the Web Player.", "warn")
+
+        self._spawn(worker())
+
     def action_cover(self) -> None:
         if isinstance(self.screen, NowPlayingScreen):
             return
@@ -1994,6 +2161,8 @@ class SpotApp(App[None]):
         self._stopping = True
         if self._poll_task is not None:
             self._poll_task.cancel()
+        if self._keepalive_task is not None and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
         if self._cover_task is not None and not self._cover_task.done():
             self._cover_task.cancel()
         if self._anim_timer is not None:
@@ -2013,6 +2182,8 @@ class SpotApp(App[None]):
         self._stopping = True
         if self._poll_task is not None:
             self._poll_task.cancel()
+        if self._keepalive_task is not None and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
         if self._cover_task is not None and not self._cover_task.done():
             self._cover_task.cancel()
         if self._anim_timer is not None:

@@ -67,6 +67,7 @@ class PlayerState:
     repeat_available: bool = False
     queue_open: bool = False
     error: str = ""
+    playback_error: str = ""
 
     @property
     def shuffle_on(self) -> bool:
