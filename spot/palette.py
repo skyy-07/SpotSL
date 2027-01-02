@@ -33,12 +33,14 @@ COMMANDS: tuple[PaletteCommand, ...] = (
     PaletteCommand("open_queue", "open queue", "open queue", "Show or hide the queue panel", ("queue",)),
     PaletteCommand("open_cover", "open cover", "open cover", "Open the large Now Playing cover view", ("cover", "now playing")),
     PaletteCommand("open_lyrics", "open lyrics", "open lyrics", "Open synced lyrics for the current track", ("lyrics",)),
+    PaletteCommand("cover_protocol", "cover protocol", "cover protocol <outline|halfblock|sixel>", "Choose how cover art is rendered", ("protocol", "cover mode"), takes_args=True),
     PaletteCommand("quick_filter", "filter", "filter", "Quick-filter the focused list", ("quick filter",)),
     PaletteCommand("context_menu", "context actions", "context actions", "Open actions for the highlighted row", ("actions",)),
     PaletteCommand("refresh_player", "refresh player", "refresh player", "Reload the Spotify Web Player", ("refresh web player",)),
     PaletteCommand("refresh_library", "refresh library", "refresh library", "Refresh Your Library from Spotify"),
     PaletteCommand("mute", "mute", "mute", "Toggle mute"),
     PaletteCommand("help", "help", "help", "Show keyboard shortcuts"),
+    PaletteCommand("clear_history", "clear history", "clear history", "Clear saved search history and last view"),
     PaletteCommand("quit", "quit", "quit", "Quit spot and restore the terminal", ("exit",)),
 )
 

@@ -115,6 +115,7 @@ class BehaviorConfig:
     animations: bool = True
     cover_cache: bool = True
     terminal_title: bool = True
+    title_progress: bool = False
     notifications: bool = False
 
 
@@ -125,6 +126,8 @@ class Config:
     behavior: BehaviorConfig = field(default_factory=BehaviorConfig)
     warnings: tuple[str, ...] = ()
     path: str = ""
+    # Dot-separated keys explicitly present (and valid) in the config file.
+    explicit: frozenset[str] = frozenset()
 
 
 # -- platform paths ------------------------------------------------------------
@@ -327,8 +330,10 @@ def parse_config_text(
         "animations": BehaviorConfig.animations,
         "cover_cache": BehaviorConfig.cover_cache,
         "terminal_title": BehaviorConfig.terminal_title,
+        "title_progress": BehaviorConfig.title_progress,
         "notifications": BehaviorConfig.notifications,
     }
+    explicit: set[str] = set()
 
     known_sections = {"theme", "keys", "behavior"}
     for section, body in raw.items():
@@ -352,6 +357,7 @@ def parse_config_text(
                     )
                     continue
                 theme_values[key] = value.strip().lower()
+                explicit.add(f"theme.{key}")
         elif section == "keys":
             for name, value in body.items():
                 canonical = _canonical_action(name)
@@ -366,6 +372,7 @@ def parse_config_text(
                     )
                     continue
                 key_values[canonical] = value.strip()
+                explicit.add(f"keys.{canonical}")
         elif section == "behavior":
             for key, value in body.items():
                 if key not in behavior_values:
@@ -384,6 +391,7 @@ def parse_config_text(
                         )
                         continue
                     behavior_values[key] = float(value)
+                    explicit.add(f"behavior.{key}")
                 elif key == "cover_protocol":
                     if not isinstance(value, str):
                         warnings.append(
@@ -410,6 +418,7 @@ def parse_config_text(
                         )
                         continue
                     behavior_values[key] = proto
+                    explicit.add(f"behavior.{key}")
                 else:
                     if not isinstance(value, bool):
                         warnings.append(
@@ -418,6 +427,7 @@ def parse_config_text(
                         )
                         continue
                     behavior_values[key] = value
+                    explicit.add(f"behavior.{key}")
 
     return Config(
         theme=ThemeConfig(**theme_values),
@@ -425,6 +435,7 @@ def parse_config_text(
         behavior=BehaviorConfig(**behavior_values),
         warnings=tuple(warnings),
         path=source,
+        explicit=frozenset(explicit),
     )
 
 

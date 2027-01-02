@@ -3,18 +3,28 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 import pytest
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
+import spot.app as spot_app_module
 from spot.app import ChoiceScreen, CommandPaletteScreen, HelpScreen, SpotApp
+from spot.awareness import (
+    TITLE_RESTORE_SEQ,
+    TITLE_SAVE_SEQ,
+    NotifyResult,
+    TerminalTitle,
+)
 from spot.config import parse_config_text
-from spot.cover import CoverArt
+from spot.cover import CoverArt, cover_protocol
 from spot.models import ActionResult, LibraryItem, PlayerState, QueueState, Track, ViewState
+from spot.session import load_session, save_session, session_path
 
 pytestmark = pytest.mark.asyncio
 
@@ -2663,4 +2673,355 @@ async def test_sleep_timer_end_of_track_and_end_of_queue() -> None:
         assert service.methods().count("play_pause") == 2
         assert service.state.playing is False
         assert app._sleep_mode is None
+
+# ---------------------------------------------------------------------------
+# Terminal title, notifications, and session restore (issues #5 and #6)
+# ---------------------------------------------------------------------------
+
+
+async def test_terminal_title_tracks_playback_and_restores_on_quit() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    writes: list[str] = []
+    app._terminal_title = TerminalTitle(writes.append, min_interval=0.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        assert writes[0] == TITLE_SAVE_SEQ
+        assert app._terminal_title.current == "▶ Veridis Quo — Daft Punk"
+
+        service.state.playing = False
+        await app._refresh_state_once()
+        await pilot.pause()
+        assert app._terminal_title.current == "⏸ Veridis Quo — Daft Punk"
+
+        service.state.playing = True
+        service.state.title = "Instant Crush"
+        service.state.artist = "Daft Punk, Julian Casablancas"
+        await app._refresh_state_once()
+        await pilot.pause()
+        assert (
+            app._terminal_title.current
+            == "▶ Instant Crush — Daft Punk, Julian Casablancas"
+        )
+
+        await pilot.press("q")
+        await wait_until(lambda: app._stopping is True)
+        await pilot.pause()
+        assert app._terminal_title.restored is True
+        assert writes[-1] == TITLE_RESTORE_SEQ
+
+
+async def test_terminal_title_progress_setting_and_nothing_playing() -> None:
+    cfg = parse_config_text("[behavior]\ntitle_progress = true\n")
+    assert cfg.behavior.title_progress is True
+    service = FakeService()
+    app = SpotApp(service, config=cfg, poll_interval=3600.0)
+    writes: list[str] = []
+    app._terminal_title = TerminalTitle(writes.append, min_interval=0.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        assert (
+            app._terminal_title.current
+            == "▶ Veridis Quo — Daft Punk · 0:01 / 5:45"
+        )
+        service.state = PlayerState(connected=True, logged_in=True)
+        await app._refresh_state_once()
+        await pilot.pause()
+        assert app._terminal_title.current == "spot"
+
+
+async def test_terminal_title_disabled_and_env_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = parse_config_text("[behavior]\nterminal_title = false\n")
+    app = SpotApp(FakeService(), config=cfg, poll_interval=3600.0)
+    writes: list[str] = []
+    app._terminal_title = TerminalTitle(writes.append, min_interval=0.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        assert writes == []
+        assert app._terminal_title.active is False
+
+    # The env var overrides the config file.
+    monkeypatch.setenv("SPOT_TERMINAL_TITLE", "1")
+    app2 = SpotApp(FakeService(), config=cfg, poll_interval=3600.0)
+    writes2: list[str] = []
+    app2._terminal_title = TerminalTitle(writes2.append, min_interval=0.0)
+    async with app2.run_test(size=(120, 40)) as pilot:
+        await app2.await_actions()
+        await pilot.pause()
+        assert app2._terminal_title.current == "▶ Veridis Quo — Daft Punk"
+        await pilot.press("q")
+        await wait_until(lambda: app2._stopping is True)
+        assert writes2[-1] == TITLE_RESTORE_SEQ
+
+
+async def test_notifications_are_opt_in_and_only_on_genuine_track_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded: list[tuple[str, str]] = []
+
+    def fake_send(title: str, artist: str) -> NotifyResult:
+        recorded.append((title, artist))
+        return NotifyResult(True, "notify-send")
+
+    monkeypatch.setattr(spot_app_module, "send_notification", fake_send)
+
+    # Default is off: a track change must not notify.
+    off_service = FakeService()
+    off_app = SpotApp(off_service, poll_interval=3600.0)
+    async with off_app.run_test(size=(120, 40)) as pilot:
+        await off_app.await_actions()
+        await pilot.pause()
+        off_service.state.title = "Aerodynamic"
+        off_service.state.cover = "cover-2"
+        await off_app._refresh_state_once()
+        await pilot.pause()
+        assert recorded == []
+
+    cfg = parse_config_text("[behavior]\nnotifications = true\n")
+    service = FakeService()
+    app = SpotApp(service, config=cfg, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        # Startup with a playing track is not a track change.
+        assert recorded == []
+        # Repeated identical polls never duplicate a notification.
+        for _ in range(3):
+            await app._refresh_state_once()
+        await pilot.pause()
+        assert recorded == []
+        # Pause/resume is not a track change.
+        service.state.playing = False
+        await app._refresh_state_once()
+        service.state.playing = True
+        await app._refresh_state_once()
+        await pilot.pause()
+        assert recorded == []
+        # A genuine identity change notifies exactly once.
+        service.state.title = "Instant Crush"
+        service.state.artist = "Daft Punk, Julian Casablancas"
+        service.state.cover = "cover-2"
+        await app._refresh_state_once()
+        await pilot.pause()
+        assert recorded == [("Instant Crush", "Daft Punk, Julian Casablancas")]
+        await app._refresh_state_once()
+        awaits = [app._refresh_state_once()]
+        await asyncio.gather(*awaits)
+        await pilot.pause()
+        assert recorded == [("Instant Crush", "Daft Punk, Julian Casablancas")]
+
+
+async def test_missing_notifier_is_silent_noop_with_one_time_status_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def missing(title: str, artist: str) -> NotifyResult:
+        calls.append((title, artist))
+        return NotifyResult(False, "", "no notifier found")
+
+    monkeypatch.setattr(spot_app_module, "send_notification", missing)
+    cfg = parse_config_text("[behavior]\nnotifications = true\n")
+    service = FakeService()
+    app = SpotApp(service, config=cfg, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        service.state.title = "Aerodynamic"
+        service.state.cover = "cover-2"
+        await app._refresh_state_once()
+        await pilot.pause()
+        status = widget_text(app.query_one("#status", Static))
+        assert "notifications unavailable" in status.lower()
+        assert app._notifier_unavailable_noted is True
+        # A second missing-notifier change does not keep nagging.
+        app._set_status("Still working.", "info")
+        service.state.title = "Something Else"
+        service.state.cover = "cover-3"
+        await app._refresh_state_once()
+        await pilot.pause()
+        assert widget_text(app.query_one("#status", Static)) == "Still working."
+        assert len(calls) == 2
+
+
+async def test_search_history_up_down_and_session_round_trip() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    state_file = Path(os.environ["SPOT_SESSION_FILE"])
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        search = app.query_one("#search", Input)
+        for query in ("daft punk", "chill"):
+            await pilot.press("slash")
+            await pilot.pause()
+            search.value = ""
+            await pilot.pause()
+            for ch in query:
+                await pilot.press(ch)
+            await pilot.press("enter")
+            await app.await_actions()
+            await pilot.pause()
+        assert search.value == "chill"
+        assert app.search_history == ["daft punk", "chill"]
+        assert state_file.exists()
+
+        search.value = ""
+        await pilot.pause()
+        await pilot.press("slash")
+        await pilot.pause()
+        await pilot.press("up")
+        await pilot.pause()
+        assert search.value == "chill"
+        await pilot.press("up")
+        await pilot.pause()
+        assert search.value == "daft punk"
+        await pilot.press("down")
+        await pilot.pause()
+        assert search.value == "chill"
+        await pilot.press("down")
+        await pilot.pause()
+        assert search.value == ""
+        await pilot.press("up")
+        await pilot.pause()
+        assert search.value == "chill"
+        assert app.focused is search
+        await app.action_quit_app()
+
+    saved = load_session(state_file)
+    assert saved.search_history == ["daft punk", "chill"]
+    assert saved.last_query == "chill"
+    assert saved.last_view == {"kind": "search", "query": "chill"}
+    assert saved.focus == "search"
+
+    # New process: restores query/view/focus without playing anything.
+    service2 = FakeService()
+    app2 = SpotApp(service2, poll_interval=3600.0)
+    async with app2.run_test(size=(120, 40)) as pilot:
+        await app2.await_actions()
+        await wait_until(
+            lambda: ("search", "chill") in service2.calls
+        )
+        await pilot.pause()
+        search2 = app2.query_one("#search", Input)
+        assert search2.value == "chill"
+        assert widget_text(app2.query_one("#view-title", Static)) == "Search results"
+        assert app2.focused is search2
+        assert "play_row" not in service2.methods()
+        assert "play_pause" not in service2.methods()
+        await pilot.press("up")
+        await pilot.pause()
+        assert search2.value == "daft punk"
+
+
+async def test_session_restores_queue_cover_protocol_and_lyrics_preference() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    state_file = Path(os.environ["SPOT_SESSION_FILE"])
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        await _open_queue_panel(app, pilot)
+        app._palette_cover_protocol("halfblock")
+        assert cover_protocol() == "halfblock"
+        app._set_lyrics_auto_scroll(False)
+        app.query_one("#queue", OptionList).focus()
+        await pilot.pause()
+        await app.action_quit_app()
+    saved = load_session(state_file)
+    assert saved.queue_visible is True
+    assert saved.cover_protocol == "halfblock"
+    assert saved.lyrics_auto_scroll is False
+    assert saved.focus == "queue"
+
+    service2 = FakeService()
+    app2 = SpotApp(service2, poll_interval=3600.0)
+    async with app2.run_test(size=(120, 40)) as pilot:
+        await app2.await_actions()
+        await pilot.pause()
+        assert app2.queue_visible is True
+        assert app2.query_one("#queue-panel").display is True
+        assert cover_protocol() == "halfblock"
+        assert app2._lyrics_auto_scroll is False
+        assert app2.focused is app2.query_one("#queue", OptionList)
+        assert "play_row" not in service2.methods()
+        assert "play_pause" not in service2.methods()
+
+
+async def test_session_restores_last_library_item_view_and_focus() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await wait_until(
+            lambda: app.query_one("#library", OptionList).option_count == 2
+        )
+        app._open_library_item(service.library[1])
+        await app.await_actions()
+        await pilot.pause()
+        assert widget_text(app.query_one("#view-title", Static)) == "Chill Mix"
+        app.query_one("#library", OptionList).focus()
+        await pilot.pause()
+        await app.action_quit_app()
+
+    service2 = FakeService()
+    app2 = SpotApp(service2, poll_interval=3600.0)
+    async with app2.run_test(size=(120, 40)) as pilot:
+        await app2.await_actions()
+        await wait_until(lambda: ("open_library_item", "Chill Mix") in service2.calls)
+        await pilot.pause()
+        assert widget_text(app2.query_one("#view-title", Static)) == "Chill Mix"
+        assert app2.focused is app2.query_one("#library", OptionList)
+        assert "play_row" not in service2.methods()
+        assert "play_pause" not in service2.methods()
+
+
+async def test_session_corrupt_file_ignored_and_clear_history_command() -> None:
+    state_file = Path(os.environ["SPOT_SESSION_FILE"])
+    state_file.write_text("{broken json", encoding="utf-8")
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        assert app.state.logged_in is True
+        assert app.search_history == []
+        await _ui_search(app, pilot, "daft punk")
+        assert app.search_history == ["daft punk"]
+        assert state_file.exists()
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "clear history")
+        assert app.screen._matches[0].id == "clear_history"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.search_history == []
+        assert app.query_one("#search", Input).value == ""
+        assert app._last_view_meta == {}
+        assert "cleared" in widget_text(app.query_one("#status", Static)).lower()
+        assert not state_file.exists()
+
+
+async def test_cover_protocol_palette_rejects_invalid_and_respects_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        app._execute_palette_command("cover_protocol", "hologram")
+        assert "Usage: cover protocol" in widget_text(app.query_one("#status", Static))
+        app._execute_palette_command("cover_protocol", "outline")
+        assert cover_protocol() == "outline"
+        assert "halfblock" not in load_session(session_path()).cover_protocol
+        monkeypatch.setenv("SPOT_COVER_PROTOCOL", "sixel")
+        app._execute_palette_command("cover_protocol", "halfblock")
+        assert cover_protocol() == "sixel"
+        assert "overrides" in widget_text(app.query_one("#status", Static))
 

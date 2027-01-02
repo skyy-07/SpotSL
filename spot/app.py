@@ -24,8 +24,9 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
+from .awareness import TerminalTitle, send_notification, terminal_title_text
 from .clipboard import copy_text
-from .config import Config, ThemeConfig, load_config
+from .config import COVER_PROTOCOLS, Config, ThemeConfig, load_config
 from .cover_cache import set_default_cover_cache
 from .cover import (
     COVER_COLS,
@@ -57,6 +58,13 @@ from .palette import (
 )
 from .parse import clamp
 from .service import SpotifyError, SpotifyService
+from .session import (
+    SessionState,
+    clear_history as clear_session_history,
+    load_session,
+    push_history,
+    save_session,
+)
 
 # Palette --------------------------------------------------------------------
 BG = "#0a0f14"
@@ -192,7 +200,7 @@ def _panel_label(text: str) -> Text:
 HELP_ITEMS = [
     ("space", "Play / pause"),
     ("n / b", "Next / previous track"),
-    ("/", "Focus the search box"),
+    ("/", "Focus the search box (↑/↓ browses recent searches)"),
     ("Enter", "Play the highlighted track, or open a playlist / artist"),
     ("c", "Open / close the large Now Playing cover view (or click the cover)"),
     ("y", "Open / close synced lyrics for the current track"),
@@ -204,6 +212,7 @@ HELP_ITEMS = [
     ("1-6 / t", "Search result type tabs: All/Songs/Albums/Artists/Playlists/Episodes"),
     ("p", "Jump to the now-playing row in the open list"),
     (":", "Open the command palette (volume, seek, sleep, search, ...)"),
+    ("", "Search box ↑/↓ navigates search history; palette `clear history` clears it"),
     ("F5", "Refresh Your Library from Spotify"),
     ("← / →", "Seek back / forward 5 seconds"),
     ("l", "Like / unlike the current track"),
@@ -221,6 +230,25 @@ HELP_ITEMS = [
     ("Esc", "Leave the search box, close the queue, or close this help"),
     ("q", "Quit spot"),
 ]
+
+
+class SearchInput(Input):
+    """Search box with Up/Down history navigation (when history exists)."""
+
+    BINDINGS = [
+        Binding("up", "history_previous", show=False, priority=True),
+        Binding("down", "history_next", show=False, priority=True),
+    ]
+
+    def action_history_previous(self) -> None:
+        handler = getattr(self.app, "_history_navigate", None)
+        if callable(handler):
+            handler(-1)
+
+    def action_history_next(self) -> None:
+        handler = getattr(self.app, "_history_navigate", None)
+        if callable(handler):
+            handler(1)
 
 
 class HelpScreen(ModalScreen[None]):
@@ -801,10 +829,14 @@ class LyricsScreen(ModalScreen[None]):
         Binding("right", "seek_forward", "Seek +5s", show=False),
         Binding("up,k", "scroll_up", "Scroll up", show=False),
         Binding("down,j", "scroll_down", "Scroll down", show=False),
+        Binding("a", "toggle_autoscroll", "Auto-scroll", show=False),
     ]
 
-    def __init__(self, state: PlayerState, **kwargs: Any) -> None:
+    def __init__(
+        self, state: PlayerState, *, auto_scroll: bool = True, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
+        self.auto_scroll = auto_scroll
         self.state = state
         self._track_key: tuple[str, str] = ("", "")
         self._lyrics: LyricsResult | None = None
@@ -823,13 +855,27 @@ class LyricsScreen(ModalScreen[None]):
             yield Static("", id="lyrics-artist")
             with VerticalScroll(id="lyrics-scroll"):
                 yield Static("", id="lyrics-message")
-            yield Static(
-                "↑/↓ scroll · space play/pause · n/b skip · ←/→ seek · y or Esc close",
-                id="lyrics-hint",
-            )
+            yield Static(self._hint_text(), id="lyrics-hint")
+
+    def _hint_text(self) -> str:
+        state = "on" if self.auto_scroll else "off"
+        return (
+            f"↑/↓ scroll · a autoscroll: {state} · space play/pause · "
+            "n/b skip · ←/→ seek · y or Esc close"
+        )
 
     def on_mount(self) -> None:
         self.apply_state(self.state)
+
+    def action_toggle_autoscroll(self) -> None:
+        self.auto_scroll = not self.auto_scroll
+        try:
+            self.query_one("#lyrics-hint", Static).update(self._hint_text())
+        except Exception:
+            pass
+        handler = getattr(self.app, "_set_lyrics_auto_scroll", None)
+        if callable(handler):
+            handler(self.auto_scroll)
 
     async def on_unmount(self) -> None:
         self._stopping = True
@@ -906,7 +952,7 @@ class LyricsScreen(ModalScreen[None]):
         self._active_index = idx
         self._style_line(prev)
         self._style_line(idx)
-        if 0 <= idx < len(self._line_widgets):
+        if self.auto_scroll and 0 <= idx < len(self._line_widgets):
             try:
                 self._line_widgets[idx].scroll_visible(animate=False, top=False)
             except Exception:
@@ -1074,9 +1120,25 @@ class SpotApp(App[None]):
         cfg = config if config is not None else load_config()
         self.config = cfg
         self.config_warnings = list(cfg.warnings)
+        self._session = load_session()
         _apply_theme_globals(cfg.theme)
-        set_default_cover_protocol(cfg.behavior.cover_protocol)
+        env_protocol = "SPOT_COVER_PROTOCOL" in os.environ
+        protocol_explicit = "behavior.cover_protocol" in cfg.explicit
+        if env_protocol or protocol_explicit:
+            active_protocol = cfg.behavior.cover_protocol
+            self._cover_protocol_pref = ""
+        elif self._session.cover_protocol:
+            active_protocol = self._session.cover_protocol
+            self._cover_protocol_pref = self._session.cover_protocol
+        else:
+            active_protocol = cfg.behavior.cover_protocol
+            self._cover_protocol_pref = ""
+        set_default_cover_protocol(active_protocol)
         set_default_cover_cache(cfg.behavior.cover_cache)
+        try:
+            set_sixel_enabled(detect_sixel_support())
+        except Exception:
+            pass
         try:
             base_css = Path(__file__).with_name("app.tcss").read_text(encoding="utf-8")
         except OSError:
@@ -1095,8 +1157,29 @@ class SpotApp(App[None]):
         animations_env = os.environ.get("SPOT_ANIMATIONS", "").strip().lower()
         if animations_env:
             self.animations_enabled = animations_env not in ("0", "false", "no", "off")
-        self.terminal_title_enabled = cfg.behavior.terminal_title
-        self.notifications_enabled = cfg.behavior.notifications
+        self.terminal_title_enabled = self._env_flag(
+            "SPOT_TERMINAL_TITLE", cfg.behavior.terminal_title
+        )
+        self.title_progress_enabled = self._env_flag(
+            "SPOT_TITLE_PROGRESS", cfg.behavior.title_progress
+        )
+        self.notifications_enabled = self._env_flag(
+            "SPOT_NOTIFICATIONS", cfg.behavior.notifications
+        )
+        self._terminal_title = TerminalTitle(self._write_terminal)
+        self._notifier_unavailable_noted = False
+        self._session_restored = False
+        self._restoring_session = False
+        self._pending_focus = ""
+        self._pending_library_restore: LibraryItem | None = None
+        self._last_view_meta: dict[str, str] = {}
+        self.search_history: list[str] = list(self._session.search_history)
+        self._history_index: int | None = None
+        self._history_draft = ""
+        self._history_setting = False
+        self._lyrics_auto_scroll = self._session.lyrics_auto_scroll
+        self._lyrics_pref_touched = False
+        self._queue_choice_touched = self._session.queue_visible is not None
         self._config_queue_pending = cfg.behavior.queue_visible
         self._sidebar_default_visible = cfg.behavior.sidebar_visible
         self._palette_return_focus: Any | None = None
@@ -1177,7 +1260,7 @@ class SpotApp(App[None]):
     def compose(self) -> ComposeResult:
         with Horizontal(id="topbar"):
             yield Static(Text("● spot", style=f"bold {GREEN_BRIGHT}"), id="brand")
-            yield Input(
+            yield SearchInput(
                 placeholder="Search songs, artists, playlists...  (press /)",
                 id="search",
             )
@@ -1249,6 +1332,13 @@ class SpotApp(App[None]):
         self.query_one("#sleep-badge").display = False
         if not self._sidebar_default_visible:
             self.query_one("#sidebar").display = False
+        if self.terminal_title_enabled:
+            self._terminal_title.start()
+        if self._session.last_query:
+            try:
+                self.query_one("#search", Input).value = self._session.last_query
+            except Exception:
+                pass
         self._set_conn("warn", "● Starting...")
         self._set_status("Connecting to Brave...", "info")
         for warning in self.config_warnings:
@@ -1312,6 +1402,17 @@ class SpotApp(App[None]):
         if isinstance(exc, ConnectionError) or "bridge" in message.lower():
             return message or "Lost connection to Brave"
         return message or exc.__class__.__name__
+
+    @staticmethod
+    def _env_flag(name: str, default: bool) -> bool:
+        raw = os.environ.get(name, "").strip().lower()
+        if not raw:
+            return default
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        return default
 
     # -- connection / polling --------------------------------------------------
     @staticmethod
@@ -1468,6 +1569,7 @@ class SpotApp(App[None]):
         self._render_library()
         if items:
             self._library_loaded = True
+        self._try_restore_library_view()
         if announce:
             self._set_status(
                 f"Your Library refreshed ({len(items)} item{'s' if len(items) != 1 else ''}).",
@@ -1527,7 +1629,12 @@ class SpotApp(App[None]):
                     self._set_status(
                         f"Config warning: {self.config_warnings[0]}", "warn"
                     )
-                if self._config_queue_pending and not self.queue_visible:
+                self._apply_session_restore()
+                if (
+                    self._config_queue_pending
+                    and not self.queue_visible
+                    and self._session.queue_visible is None
+                ):
                     self._config_queue_pending = False
                     self._toggle_queue_visible(True)
         else:
@@ -1559,6 +1666,8 @@ class SpotApp(App[None]):
         if track_changed:
             self._title_flash = 1.0
         self._maybe_sleep_on_state(state, track_changed)
+        self._maybe_notify_track_change(previous, state)
+        self._apply_terminal_title(state)
         self._paint_title()
         self.query_one("#np-artist", Static).update(Text(artist_text, style=MUTED))
 
@@ -2226,11 +2335,16 @@ class SpotApp(App[None]):
         self._render_results(f"Could not load this view: {message}", empty_kind="error")
 
     # -- view / action workers --------------------------------------------------
-    def _submit_search(self, query: str) -> None:
+    def _submit_search(self, query: str, *, record: bool = True) -> None:
         q = query.strip()
         if not q:
             self._set_status("Type something to search for.", "warn")
             return
+        if record:
+            self._record_search(q)
+        self._last_view_meta = {"kind": "search", "query": q}
+        if not self._restoring_session:
+            self._save_session()
         self._view_seq += 1
         token = self._view_seq
         self._show_view(
@@ -2270,10 +2384,21 @@ class SpotApp(App[None]):
                 )
             else:
                 self._set_status(f"No results for “{q}”.", "warn")
+            self._apply_pending_focus()
 
         self._spawn(worker())
 
     def _open_library_item(self, item: LibraryItem) -> None:
+        if not self._restoring_session:
+            self._last_view_meta = {
+                "kind": "library",
+                "title": item.title,
+                "meta": item.meta,
+                "item_kind": item.kind,
+                "subtitle": item.subtitle,
+                "count": item.count,
+            }
+            self._save_session()
         self._view_seq += 1
         token = self._view_seq
         self._show_view(
@@ -2311,10 +2436,19 @@ class SpotApp(App[None]):
                 )
             else:
                 self._set_status(f"Opened {view.title} - no playable tracks found.", "warn")
+            self._apply_pending_focus()
 
         self._spawn(worker())
 
     def _open_href(self, track: Track) -> None:
+        if not self._restoring_session:
+            self._last_view_meta = {
+                "kind": "href",
+                "href": track.href,
+                "title": track.title,
+                "track_kind": track.kind,
+            }
+            self._save_session()
         self._view_seq += 1
         token = self._view_seq
         self._show_view(
@@ -2356,6 +2490,7 @@ class SpotApp(App[None]):
                 self._set_status(
                     f"Opened {view.title} - nothing to play here.", "warn"
                 )
+            self._apply_pending_focus()
 
         self._spawn(worker())
 
@@ -2449,6 +2584,9 @@ class SpotApp(App[None]):
         if want == self.queue_visible:
             return
         self.queue_visible = want
+        self._queue_choice_touched = True
+        if not self._restoring_session:
+            self._save_session()
         panel = self.query_one("#queue-panel")
         panel.display = want
         if want:
@@ -2551,8 +2689,17 @@ class SpotApp(App[None]):
 
     @on(Input.Changed, "#search")
     def _on_search_changed(self, event: Input.Changed) -> None:
-        # Nothing to do; kept so the search box stays the single source of truth.
-        return
+        # Typing manually leaves history browsing mode; programmatic history
+        # navigation keeps the current index.
+        if (
+            self._history_index is not None
+            and 0 <= self._history_index < len(self.search_history)
+            and event.value == self.search_history[self._history_index]
+        ):
+            return
+        if not self._history_setting:
+            self._history_index = None
+            self._history_draft = event.value
 
     @on(Input.Changed, "#filter")
     def _on_filter_changed(self, event: Input.Changed) -> None:
@@ -3341,6 +3488,292 @@ class SpotApp(App[None]):
             f"Now playing “{self.state.title}” is not in this list.", "warn"
         )
 
+    # -- terminal title, notifications and session state -------------------------
+    def _write_terminal(self, data: str) -> None:
+        try:
+            driver = getattr(self, "_driver", None)
+            if driver is not None:
+                driver.write(data)
+        except Exception:
+            pass
+
+    def _apply_terminal_title(
+        self, state: PlayerState | None = None, *, force: bool = False
+    ) -> None:
+        if not self.terminal_title_enabled:
+            return
+        text = terminal_title_text(
+            state if state is not None else self.state,
+            include_progress=self.title_progress_enabled,
+        )
+        self._terminal_title.update(text, force=force)
+
+    def _restore_terminal_title(self) -> None:
+        if self.terminal_title_enabled:
+            self._terminal_title.restore()
+
+    def _maybe_notify_track_change(
+        self, previous: PlayerState, state: PlayerState
+    ) -> None:
+        if not self.notifications_enabled:
+            return
+        # Only genuine track changes while logged in: never on startup/login,
+        # pause/resume, or poll errors.
+        if not previous.logged_in or not state.logged_in:
+            return
+        if not previous.has_track or not state.has_track:
+            return
+        old_id = (previous.title, previous.artist, previous.cover)
+        new_id = (state.title, state.artist, state.cover)
+        if old_id == new_id:
+            return
+        self._last_notified_key = new_id  # type: ignore[attr-defined]
+        try:
+            result = send_notification(state.title, state.artist)
+        except Exception:
+            return
+        if result.delivered:
+            return
+        if result.error == "no notifier found":
+            if not self._notifier_unavailable_noted:
+                self._notifier_unavailable_noted = True
+                try:
+                    self.log.warning(
+                        "desktop notifications enabled but no notifier was found"
+                    )
+                except Exception:
+                    pass
+                self._set_status(
+                    "Desktop notifications unavailable: no notifier found "
+                    "(install notify-send or osascript).",
+                    "warn",
+                )
+        else:
+            try:
+                self.log.warning(
+                    f"desktop notification failed ({result.notifier}): {result.error}"
+                )
+            except Exception:
+                pass
+
+    def _set_lyrics_auto_scroll(self, value: bool) -> None:
+        self._lyrics_auto_scroll = bool(value)
+        self._lyrics_pref_touched = True
+        self._save_session()
+
+    def _record_search(self, query: str) -> None:
+        q = query.strip()
+        if not q:
+            return
+        self.search_history = push_history(self.search_history, q)
+        self._history_index = None
+        self._history_draft = ""
+        if not self._restoring_session:
+            self._save_session()
+
+    def _history_navigate(self, step: int) -> None:
+        if not self.search_history:
+            return
+        try:
+            search = self.query_one("#search", Input)
+        except Exception:
+            return
+        if self._history_index is None:
+            if step > 0:
+                return
+            self._history_draft = search.value
+            idx = len(self.search_history) - 1
+            # If the box already shows the newest entry, Up jumps to the
+            # previous one instead of appearing to do nothing.
+            if (
+                len(self.search_history) > 1
+                and search.value.strip() == self.search_history[-1]
+            ):
+                idx -= 1
+        else:
+            idx = self._history_index + step
+            if idx >= len(self.search_history):
+                self._history_index = None
+                self._history_setting = True
+                try:
+                    search.value = self._history_draft
+                    search.cursor_position = len(search.value)
+                finally:
+                    self._history_setting = False
+                return
+            idx = max(0, idx)
+        self._history_index = idx
+        self._history_setting = True
+        try:
+            search.value = self.search_history[idx]
+            search.cursor_position = len(search.value)
+        finally:
+            self._history_setting = False
+
+    def _current_panel_id(self) -> str:
+        focused = self.focused
+        widget_id = getattr(focused, "id", None)
+        if widget_id in ("search", "results", "library", "queue"):
+            return widget_id
+        return "results"
+
+    def _build_session_state(self) -> SessionState:
+        last_query = ""
+        try:
+            last_query = self.query_one("#search", Input).value.strip()
+        except Exception:
+            pass
+        focus = self._current_panel_id()
+        if focus == "results":
+            focus = ""
+        queue_visible = (
+            self.queue_visible
+            if (self._queue_choice_touched or self.queue_visible)
+            else None
+        )
+        return SessionState(
+            last_query=last_query,
+            search_history=list(self.search_history),
+            last_view=dict(self._last_view_meta),
+            focus=focus,
+            queue_visible=queue_visible,
+            cover_protocol=self._cover_protocol_pref,
+            lyrics_auto_scroll=self._lyrics_auto_scroll,
+        )
+
+    def _save_session(self) -> None:
+        if self._restoring_session:
+            return
+        try:
+            state = self._build_session_state()
+            if save_session(state):
+                self._session = state
+        except Exception:
+            pass
+
+    def _apply_pending_focus(self) -> None:
+        target = self._pending_focus
+        if not target:
+            return
+        if self._pending_library_restore is not None:
+            return
+        self._pending_focus = ""
+        try:
+            if target == "search":
+                self.query_one("#search", Input).focus()
+            elif target == "library":
+                sidebar = self.query_one("#sidebar")
+                if sidebar.display:
+                    self.query_one("#library", OptionList).focus()
+                else:
+                    self.query_one("#results", OptionList).focus()
+            elif target == "queue":
+                if self.queue_visible and self.query_one("#queue-panel").display:
+                    self.query_one("#queue", OptionList).focus()
+                else:
+                    self.query_one("#results", OptionList).focus()
+            else:
+                self.query_one("#results", OptionList).focus()
+        except Exception:
+            pass
+
+    def _try_restore_library_view(self) -> bool:
+        wanted = self._pending_library_restore
+        if wanted is None:
+            return False
+        found: LibraryItem | None = None
+        title_low = wanted.title.strip().lower()
+        for item in self.library_items:
+            if item.title.strip().lower() != title_low:
+                continue
+            if wanted.kind and item.kind and item.kind != wanted.kind:
+                continue
+            found = item
+            break
+        if found is not None:
+            self._pending_library_restore = None
+            self._last_view_meta = {
+                "kind": "library",
+                "title": found.title,
+                "meta": found.meta,
+                "item_kind": found.kind,
+                "subtitle": found.subtitle,
+                "count": found.count,
+            }
+            self._open_library_item(found)
+            return True
+        if self._library_loaded:
+            self._pending_library_restore = None
+            self._apply_pending_focus()
+        return False
+
+    def _apply_session_restore(self) -> None:
+        if self._session_restored:
+            return
+        self._session_restored = True
+        session = self._session
+        self._restoring_session = True
+        try:
+            if session.last_query:
+                try:
+                    self.query_one("#search", Input).value = session.last_query
+                except Exception:
+                    pass
+            if session.queue_visible is not None:
+                self._config_queue_pending = False
+                self._queue_choice_touched = True
+                if session.queue_visible != self.queue_visible:
+                    self._toggle_queue_visible(session.queue_visible)
+            view = dict(session.last_view)
+            view_inflight = False
+            if view:
+                self._last_view_meta = view
+                kind = view.get("kind")
+                if kind == "search":
+                    query = view.get("query") or session.last_query
+                    if query:
+                        try:
+                            self.query_one("#search", Input).value = query
+                        except Exception:
+                            pass
+                        self._submit_search(query, record=False)
+                        view_inflight = True
+                elif kind == "library" and view.get("title"):
+                    self._pending_library_restore = LibraryItem(
+                        title=view.get("title", ""),
+                        meta=view.get("meta", ""),
+                        kind=view.get("item_kind", ""),
+                        subtitle=view.get("subtitle", ""),
+                        count=view.get("count", ""),
+                    )
+                    if self._try_restore_library_view():
+                        view_inflight = True
+                    elif self._pending_library_restore is not None:
+                        # Wait for Your Library to finish loading.
+                        view_inflight = True
+                elif kind == "href" and view.get("href"):
+                    self._open_href(
+                        Track(
+                            title=view.get("title", "") or "Spotify",
+                            href=view.get("href", ""),
+                            kind=view.get("track_kind", "") or "playlist",
+                        )
+                    )
+                    view_inflight = True
+            self._pending_focus = session.focus
+            if self._pending_focus and not view_inflight:
+                self._apply_pending_focus()
+        finally:
+            self._restoring_session = False
+
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        if (
+            self._session_restored
+            and not self._restoring_session
+            and not getattr(self, "_stopping", False)
+        ):
+            self._save_session()
+
     # -- command palette ---------------------------------------------------------
     def action_command_palette(self) -> None:
         if isinstance(self.focused, Input):
@@ -3418,6 +3851,8 @@ class SpotApp(App[None]):
             self.action_cover()
         elif cmd_id == "open_lyrics":
             self.action_lyrics()
+        elif cmd_id == "cover_protocol":
+            self._palette_cover_protocol(arg)
         elif cmd_id == "quick_filter":
             self.action_quick_filter()
         elif cmd_id == "context_menu":
@@ -3430,6 +3865,8 @@ class SpotApp(App[None]):
             self.action_mute()
         elif cmd_id == "help":
             self.action_help()
+        elif cmd_id == "clear_history":
+            self._palette_clear_history()
         elif cmd_id == "quit":
             self._spawn(self.action_quit_app())
         else:
@@ -3501,6 +3938,57 @@ class SpotApp(App[None]):
             )
             return
         self._open_library_item(wanted)
+
+    def _palette_cover_protocol(self, arg: str) -> None:
+        proto = arg.strip().lower()
+        aliases = {"halfblocks": "halfblock", "braille": "outline"}
+        proto = aliases.get(proto, proto)
+        if not proto:
+            self._set_status(
+                f"Cover protocol: {cover_protocol()} "
+                "(usage: cover protocol <outline|halfblock|sixel>).",
+                "info",
+            )
+            return
+        if proto not in COVER_PROTOCOLS:
+            self._set_status(
+                "Usage: cover protocol <outline|halfblock|sixel>", "warn"
+            )
+            return
+        if "SPOT_COVER_PROTOCOL" in os.environ:
+            self._set_status(
+                "SPOT_COVER_PROTOCOL is set in the environment and overrides the "
+                "cover protocol.",
+                "warn",
+            )
+            return
+        set_default_cover_protocol(proto)
+        set_sixel_enabled(detect_sixel_support())
+        self._cover_protocol_pref = proto
+        self._save_session()
+        # Refresh the currently playing cover in the new mode.
+        if self._cover_url:
+            url = self._cover_url
+            self._cover_url = ""
+            self._start_cover_load(url)
+        self._set_status(f"Cover protocol set to {proto}.", "ok")
+
+    def _palette_clear_history(self) -> None:
+        self.search_history = []
+        self._history_index = None
+        self._history_draft = ""
+        self._last_view_meta = {}
+        try:
+            self.query_one("#search", Input).value = ""
+        except Exception:
+            pass
+        try:
+            cleared = clear_session_history(self._build_session_state())
+            if save_session(cleared):
+                self._session = cleared
+        except Exception:
+            pass
+        self._set_status("Search history and last view cleared.", "ok")
 
     def _set_shuffle_mode(self, target: str) -> None:
         if not self._logged_in():
@@ -3892,7 +4380,7 @@ class SpotApp(App[None]):
         if isinstance(self.screen, LyricsScreen):
             return
         self._clear_main_cover_overlay()
-        screen = LyricsScreen(self.state)
+        screen = LyricsScreen(self.state, auto_scroll=self._lyrics_auto_scroll)
         self._lyrics_screen = screen
         self.push_screen(screen, callback=self._on_lyrics_closed)
 
@@ -4024,6 +4512,8 @@ class SpotApp(App[None]):
         self._run_action("Mute", self.service.toggle_mute)
 
     async def action_quit_app(self) -> None:
+        self._save_session()
+        self._restore_terminal_title()
         self._stopping = True
         if self._poll_task is not None:
             self._poll_task.cancel()
@@ -4046,6 +4536,8 @@ class SpotApp(App[None]):
         self.exit()
 
     async def on_unmount(self) -> None:
+        self._save_session()
+        self._restore_terminal_title()
         self._stopping = True
         if self._poll_task is not None:
             self._poll_task.cancel()

@@ -77,16 +77,17 @@ sidebar_visible = true       # show Your Library sidebar
 animations = true            # false disables cover/eq/bar animations
 cover_cache = true           # cache cover images on disk
 terminal_title = true        # update terminal title with the current track
+title_progress = false       # include position / duration in the title
 notifications = false        # opt-in desktop notifications on track change
 ```
 
 Short aliases are accepted for key actions (`play`, `next`, `prev`, `search`, `queue`, `quit`, ...). Python 3.11+ parses TOML with the standard-library `tomllib`; Python 3.10 uses a small built-in fallback parser for `[section]` headers and scalar values, so there are no extra runtime dependencies.
 
-Environment overrides: `SPOT_COVER_PROTOCOL` overrides `behavior.cover_protocol`, `SPOT_ANIMATIONS=0` disables animations, `SPOT_COVER_CACHE=0` disables the cover cache, and `SPOT_KEEPALIVE=0` disables the CDP keepalive ping. Existing bridge variables (`SPOT_WIN_PYTHON`, `SPOT_BRAVE_EXE`, `SPOT_CDP_PORT`, `SPOT_PROFILE_DIR`, `SPOT_URL`, `SPOT_DIRECT_BRIDGE`) still work as before.
+Environment overrides: `SPOT_COVER_PROTOCOL` overrides `behavior.cover_protocol`, `SPOT_ANIMATIONS=0` disables animations, `SPOT_COVER_CACHE=0` disables the cover cache, `SPOT_TERMINAL_TITLE=0` disables the terminal title, `SPOT_TITLE_PROGRESS=1` adds progress to the title, `SPOT_NOTIFICATIONS=1` enables desktop notifications, `SPOT_SESSION_FILE` relocates the session file, and `SPOT_KEEPALIVE=0` disables the CDP keepalive ping. Existing bridge variables (`SPOT_WIN_PYTHON`, `SPOT_BRAVE_EXE`, `SPOT_CDP_PORT`, `SPOT_PROFILE_DIR`, `SPOT_URL`, `SPOT_DIRECT_BRIDGE`) still work as before.
 
 ## Using spot
 
-- **Search**: press `/`, type a song, artist, playlist, album or show, press `Enter`. Results appear in the middle panel.
+- **Search**: press `/`, type a song, artist, playlist, album or show, press `Enter`. Results appear in the middle panel. While the search box is focused, `↑`/`↓` browse your recent searches (the in-progress text is restored when you press `↓` past the newest entry).
 - **Play / open**: `Enter` on a song/episode plays it; on an artist, playlist, album or show it opens the track list. Playlists and Liked Songs from **Your Library** in the sidebar open the same way.
 - **Queue**: press `u` to mirror Spotify's Queue side panel. spot opens Spotify's own queue while its panel is visible and closes it again when hidden (if spot opened it). With the queue focused, `Ctrl+↑`/`Ctrl+↓` (or `Shift+↑`/`Shift+↓`) reorders the highlighted row, and `d`/`Del` removes it. Reordering uses Spotify's own drag-and-drop on the queue panel and is validated; if the Web Player ignores the drag, spot says so in the status line instead of pretending it worked.
 - **Search result tabs**: after a search, `1`–`6` switch between All / Songs / Albums / Artists / Playlists / Episodes, and `t` cycles through them without re-running the search. The active tab and match count are shown under the view title.
@@ -95,8 +96,9 @@ Environment overrides: `SPOT_COVER_PROTOCOL` overrides `behavior.cover_protocol`
 - **Context actions**: press `a` on a highlighted row to open a small action menu. Song rows offer **Play next**, **Add to queue**, **Add to playlist…** (pick from playlists in Your Library), **Go to album**, **Go to artist**, **Copy Spotify link** and **Add to / remove from Liked Songs**; queue rows also offer move up/down and remove. Non-song rows only offer Open / Copy link, and library rows offer Open / Refresh. These actions use Spotify's own row context menus, so if a row or Spotify build does not offer an item, spot reports it in the status line. `Esc` or `q` cancels without side effects and returns focus to the list. Clipboard copy uses `pbcopy` on macOS and `clip.exe` / PowerShell / `wl-copy` / `xclip` / `xsel` on Linux & WSL, degrading to a status-line warning if no clipboard tool is installed.
 - **Playlist browsing**: playlists, albums, artists and Liked Songs in **Your Library** open read-only in the middle panel; `F5` refreshes the sidebar from Spotify. Writes that require the Spotify Web API / Premium are intentionally not offered.
 - **Vim-style navigation**: while a list is focused (and never while typing in the search box), `j`/`k` move down/up, `g`/`G` jump to the first/last row, `Ctrl+D`/`Ctrl+U` move half a page, and `PgUp`/`PgDn`/`Home`/`End` work as expected.
-- **Command palette**: press `:` (when not typing in the search box) to open a fuzzy-searchable palette of actions. Type to filter, use `↑`/`↓` to choose, `Enter` to run and `Esc` to cancel; focus returns to the previously focused panel. Commands cover the existing shortcuts plus parameterized actions: `volume 40`, `volume up`/`down`, `seek 1:30`, `sleep 30m`, `sleep off` (empty `sleep` opens a 15m/30m/1h/end-of-track/end-of-queue menu), `play liked songs`, `shuffle smart`, `repeat one`/`all`/`off`, `open queue`/`cover`/`lyrics`, `search <query>`, `filter`, `context actions`, refresh/help and `quit`. Each command shows a usage hint, and results or errors go through the status line.
+- **Command palette**: press `:` (when not typing in the search box) to open a fuzzy-searchable palette of actions. Type to filter, use `↑`/`↓` to choose, `Enter` to run and `Esc` to cancel; focus returns to the previously focused panel. Commands cover the existing shortcuts plus parameterized actions: `volume 40`, `volume up`/`down`, `seek 1:30`, `sleep 30m`, `sleep off` (empty `sleep` opens a 15m/30m/1h/end-of-track/end-of-queue menu), `play liked songs`, `shuffle smart`, `repeat one`/`all`/`off`, `open queue`/`cover`/`lyrics`, `search <query>`, `cover protocol outline|halfblock|sixel`, `clear history`, `filter`, `context actions`, refresh/help and `quit`. Each command shows a usage hint, and results or errors go through the status line.
 - **Sleep timer**: `sleep 30m` (or `15m`, `1h`, `track`, `queue`) pauses playback when the timer ends; the player bar shows the remaining time and `sleep off` cancels it. A timer never quits spot, keeps running while modals are open, and won’t double-toggle if you already paused.
+- **Session restore**: spot remembers the last search/view, search history, focused panel, queue visibility, cover-protocol preference and the lyrics auto-scroll preference (`a` in the lyrics view). Restore is best-effort and never auto-plays; delete the file below (or run `clear history` in the palette) to reset saved search/view state. The file contains only UI preferences — never passwords, cookies, tokens or login/playback state.
 - **Help**: press `?` for the shortcut list. `q` quits (while the search box is focused, `q` types a letter instead).
 
 | Key | Action |
@@ -132,6 +134,12 @@ Environment overrides: `SPOT_COVER_PROTOCOL` overrides `behavior.cover_protocol`
 
 Player-bar buttons and the seek / volume bars are also clickable.
 
+### Track awareness and session state
+
+- **Terminal title**: while spot runs, the terminal tab shows `▶ <Title> — <Artist>` (or `⏸` when paused, plain `spot` when nothing plays). Updates are throttled to about once per second and do not affect the TUI; the previous title is saved/restored when spot exits. Set `title_progress = true` (or `SPOT_TITLE_PROGRESS=1`) to append `mm:ss / mm:ss`; disable the title entirely with `terminal_title = false` or `SPOT_TERMINAL_TITLE=0`.
+- **Desktop notifications**: opt-in via `notifications = true` under `[behavior]` or `SPOT_NOTIFICATIONS=1`. spot notifies only on genuine track changes (title/artist/cover identity) — not startup/login, pause/resume, or polling errors — using `notify-send` or `wsl-notify-send.exe` on Linux/WSL and `terminal-notifier`/`osascript` on macOS. If no notifier is installed it is a silent no-op with a one-time status/log note; the UI never blocks or crashes.
+- **Session file**: saved atomically (temp file + rename) at `~/.local/state/spot/session.json` on Linux/WSL (respects `XDG_STATE_HOME`) or `~/Library/Application Support/spot/session.json` on macOS; override with `SPOT_SESSION_FILE`. A missing/corrupt file is ignored, and no file is created when there is nothing to save. Use `clear history` in the command palette to clear search history/last view, or simply delete the file to reset everything.
+
 ### UI and animations
 
 - **Album cover with an animated outline** in the player bar: the default `outline` protocol renders Spotify's cover as local Braille art (with a procedural fallback before the image loads), `halfblock` renders truecolour half-block thumbnails, and `sixel` is opt-in pixel graphics in terminals that support it. Set `cover_protocol` in config or `SPOT_COVER_PROTOCOL=outline|halfblock|sixel` to choose. A green glow comet orbits the rounded frame while a track is playing, slows to a dim breathe when paused, and sweeps around the cover on every track change.
@@ -156,6 +164,7 @@ Every action result, including unavailable controls and errors, is shown in the 
 
 - `spot/app.py`, `spot/app.tcss` — Textual UI, styling, animations and background polling/action workers.
 - `spot/config.py` — pure TOML config loading/validation, platform paths and defaults.
+- `spot/awareness.py`, `spot/session.py` — pure terminal-title/notification helpers and credential-free session state.
 - `spot/palette.py` — pure command-palette fuzzy matching and command/duration/seek parsing.
 - `spot/cover.py`, `spot/cover_cache.py` — cover art download/decode (Pillow), outline widget and on-disk cover cache.
 - `spot/service.py` — blocking Spotify page actions; all calls run off the UI thread.
