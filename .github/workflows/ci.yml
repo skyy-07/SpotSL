@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install spot and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pytest pytest-asyncio
+
+      - name: Check install.sh syntax
+        if: runner.os != 'Windows'
+        run: bash -n install.sh
+
+      - name: Verify windows/spot_bridge.py stays stdlib-only
+        run: |
+          python -c "
+          import ast, sys
+          tree = ast.parse(open('windows/spot_bridge.py', encoding='utf-8').read())
+          stdlib = sys.stdlib_module_names
+          bad = set()
+          for node in ast.walk(tree):
+              if isinstance(node, ast.Import):
+                  for alias in node.names:
+                      top = alias.name.split('.')[0]
+                      if top not in stdlib:
+                          bad.add(top)
+              elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                  top = node.module.split('.')[0]
+                  if top not in stdlib:
+                      bad.add(top)
+          if bad:
+              raise SystemExit(f'Non-stdlib imports in windows/spot_bridge.py: {sorted(bad)}')
+          print('windows/spot_bridge.py stdlib-only check passed')
+          "
+
+      - name: CLI smoke check
+        run: python -m spot --version
+
+      - name: Run test suite
+        run: python -m pytest tests -q
