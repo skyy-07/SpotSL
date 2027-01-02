@@ -154,13 +154,13 @@ STATE_JS = r"""
   // match narrow and scoped to visible nodes so normal page copy never trips
   // the recovery banner.
   let playbackError = '';
-  const errorRe = /(can['’]t play[^.\n]{0,80}|couldn['’]t play[^.\n]{0,80}|unable to play[^.\n]{0,80}|something went wrong[^.\n]{0,80}|playback error[^.\n]{0,80})/i;
+  const errorRe = /(can['’]t play[^.\n]{0,80}|couldn['’]t play[^.\n]{0,80}|unable to play[^.\n]{0,80}|playback error[^.\n]{0,80})/i;
   const errorNodes = [...document.querySelectorAll(
     '[role="alert"], [role="dialog"], [aria-live], [data-testid*="error"], [data-testid*="snackbar"], [data-testid*="toast"]'
   )];
   for (const el of errorNodes) {
     const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) continue;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) continue;
     const match = (el.innerText || '').match(errorRe);
@@ -181,7 +181,11 @@ STATE_JS = r"""
       adPlaying = true;
     }
   }
-  if (!adPlaying && /^(advertisement|ad)\b/i.test(out.docTitle || '')) adPlaying = true;
+  if (
+    !adPlaying &&
+    !/^\/(track|episode)\//.test(trackHref) &&
+    /^(?:spotify\s*[•·–-]\s*)?advertisement(?:\s*[•·–-]\s*spotify)?$/i.test(clean(out.docTitle || ''))
+  ) adPlaying = true;
   if (!adPlaying) {
     try {
       const api = window.PlayerAPI;
@@ -641,6 +645,12 @@ _QUEUE_ROW_HELPERS = r"""
   };
   const findQueueRow = (wantTitle, wantArtist, wantIndex) => {
     const rows = queueRows();
+    if (wantIndex !== null && wantIndex >= 0 && wantIndex < rows.length) {
+      const candidate = rows[wantIndex];
+      if (candidate.title === wantTitle && (!wantArtist || !candidate.artist || candidate.artist === wantArtist)) {
+        return candidate;
+      }
+    }
     let target = rows.find(r => r.title === wantTitle && (!wantArtist || !r.artist || r.artist === wantArtist));
     if (!target) target = rows.find(r => r.title === wantTitle);
     if (!target && wantIndex !== null && wantIndex >= 0 && wantIndex < rows.length) target = rows[wantIndex];
@@ -695,7 +705,14 @@ def queue_move_row_js(
   const rows = queueRows();
   const wantIndex = %s, delta = %s;
   const wantTitle = %s, wantArtist = %s;
-  let from = rows.findIndex(r => r.title === wantTitle && (!wantArtist || !r.artist || r.artist === wantArtist));
+  let from = -1;
+  if (wantIndex !== null && wantIndex >= 0 && wantIndex < rows.length) {
+    const candidate = rows[wantIndex];
+    if (candidate.title === wantTitle && (!wantArtist || !candidate.artist || candidate.artist === wantArtist)) {
+      from = wantIndex;
+    }
+  }
+  if (from < 0) from = rows.findIndex(r => r.title === wantTitle && (!wantArtist || !r.artist || r.artist === wantArtist));
   if (from < 0) from = rows.findIndex(r => r.title === wantTitle);
   if (from < 0 && wantIndex !== null && wantIndex >= 0 && wantIndex < rows.length) from = wantIndex;
   if (from < 0) return {ok: false, reason: 'That queue row is no longer on the page'};
@@ -870,7 +887,7 @@ def menu_liked_js() -> str:
 
 CLOSE_MENU_JS = r"""
 (() => {
-  if (!document.querySelector('[data-testid="context-menu"]')) return false;
+  if (!document.querySelector('[data-testid="context-menu"], [role="menu"]')) return false;
   document.body.click();
   return true;
 })()

@@ -46,7 +46,8 @@ def test_keepalive_enables_focus_emulation_once_and_probes_page() -> None:
     assert S.KEEPALIVE_JS in bridge.evaluated
     assert service.keepalive() is True
     focus_calls = [c for c in bridge.calls if c[1] == "Emulation.setFocusEmulationEnabled"]
-    assert len(focus_calls) == 1
+    # Re-applied on each tick so silent CDP reconnects never drop focus emulation.
+    assert len(focus_calls) == 2
     assert bridge.evaluated.count(S.KEEPALIVE_JS) == 2
 
 

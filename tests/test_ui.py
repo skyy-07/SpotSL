@@ -1363,13 +1363,14 @@ async def test_playback_error_banner_and_auto_skip_next_track() -> None:
         await pilot.pause()
         banner = app.query_one("#playback-banner", Static)
         assert banner.display is True
+        assert banner.content_region.height >= 1
         assert "Can't play this right now" in widget_text(banner)
         await wait_until(lambda: service.methods().count("next_track") >= 1)
         await pilot.pause()
-        # A persistent error retries at most twice, so it cannot loop forever.
+        # Cooldown prevents a lingering toast from skipping the next healthy track.
         await asyncio.sleep(0.25)
         await pilot.pause()
-        assert service.methods().count("next_track") == 2
+        assert service.methods().count("next_track") == 1
         # Once the page stops reporting the error the banner disappears.
         service.state.playback_error = ""
         await wait_until(lambda: app.query_one("#playback-banner", Static).display is False)

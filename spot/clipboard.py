@@ -25,33 +25,34 @@ def _is_wsl() -> bool:
     return "microsoft" in release.lower()
 
 
+_PS_CLIPBOARD = (
+    "[Console]::InputEncoding=[Text.Encoding]::UTF8; "
+    "Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+)
+
+
 def _candidates() -> list[tuple[str, list[str], str]]:
     """Return (binary, argv, encoding) candidates for this platform.
 
     ``encoding`` is passed to ``subprocess.run(..., input=text.encode(encoding))``.
-    Windows' ``clip.exe`` works best with UTF-16LE for non-ASCII titles/links.
+    Windows' ``clip``/``clip.exe`` expect UTF-16 with BOM for non-ASCII text.
     """
     if sys.platform == "darwin":
         return [("pbcopy", ["pbcopy"], "utf-8")]
     if os.name == "nt":
         return [
-            ("powershell", ["powershell", "-NoProfile", "-Command", "Set-Clipboard"], "utf-8"),
-            ("clip", ["clip"], "utf-8"),
+            ("powershell", ["powershell", "-NoProfile", "-Command", _PS_CLIPBOARD], "utf-8"),
+            ("clip", ["clip"], "utf-16"),
         ]
     tools: list[tuple[str, list[str], str]] = []
     if _is_wsl():
         # clip.exe is on PATH in most WSL distros; PowerShell is a fallback.
         tools.extend(
             [
-                ("clip.exe", ["clip.exe"], "utf-16le"),
+                ("clip.exe", ["clip.exe"], "utf-16"),
                 (
                     "powershell.exe",
-                    [
-                        "powershell.exe",
-                        "-NoProfile",
-                        "-Command",
-                        "Set-Clipboard",
-                    ],
+                    ["powershell.exe", "-NoProfile", "-Command", _PS_CLIPBOARD],
                     "utf-8",
                 ),
             ]

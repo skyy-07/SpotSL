@@ -82,3 +82,14 @@ def test_copy_text_macos_uses_pbcopy(monkeypatch: pytest.MonkeyPatch) -> None:
     ok, _ = clipboard.copy_text("link", which=which, runner=runner)
     assert ok is True
     assert calls == [["/usr/bin/pbcopy"]]
+
+
+def test_wsl_clipboard_candidates_use_utf16_and_ps_stdin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(clipboard.sys, "platform", "linux")
+    monkeypatch.setattr(clipboard.os, "name", "posix")
+    monkeypatch.setattr(clipboard, "_is_wsl", lambda: True)
+    candidates = {name: (argv, enc) for name, argv, enc in clipboard._candidates()}
+    assert candidates["clip.exe"][1] == "utf-16"
+    assert "ReadToEnd()" in candidates["powershell.exe"][0][-1]

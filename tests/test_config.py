@@ -286,7 +286,7 @@ def test_duration_and_seek_parsers() -> None:
     assert parse_duration_seconds("0.2s") == pytest.approx(0.2)
     assert parse_duration_seconds("1:30") == 90
     assert parse_duration_seconds("1:30:00") == 5400
-    for bad in ("", "abc", "0m", "1:99", "-5m"):
+    for bad in ("", "abc", "0m", "1:99", "-5m", "9" * 308 + "h"):
         assert parse_duration_seconds(bad) is None
     assert parse_seek_seconds("1:30") == 90
     assert parse_seek_seconds("90") == 90

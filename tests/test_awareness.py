@@ -185,3 +185,33 @@ def test_send_notification_never_raises_and_launches_once() -> None:
     )
     assert failed.delivered is False
     assert "permission" in failed.error
+
+
+def test_notification_and_title_injection_guards() -> None:
+    from spot.awareness import sanitize_title
+
+    assert sanitize_title("Song\x9c\x9b31mPWN\x9cTitle") == "Song31mPWNTitle"
+
+    ns = notification_command(
+        "--urgency=critical",
+        "Artist",
+        platform="linux",
+        which=lambda name: "/usr/bin/notify-send" if name == "notify-send" else None,
+        env={},
+    )
+    assert ns is not None
+    assert ns.argv == ("/usr/bin/notify-send", "-a", "spot", "--", "--urgency=critical", "Artist")
+
+    evil = "x')); $(Start-Process calc); #"
+    ps = notification_command(
+        evil,
+        "Don't Stop",
+        platform="linux",
+        which=lambda name: "/mnt/c/powershell.exe" if name == "powershell.exe" else None,
+        env={"WSL_DISTRO_NAME": "Ubuntu"},
+    )
+    assert ps is not None
+    assert ps.name == "powershell.exe"
+    script = ps.argv[3]
+    assert evil not in script
+    assert "FromBase64String" in script

@@ -6,8 +6,8 @@ that ignores title escapes must never raise or block the UI.
 """
 from __future__ import annotations
 
+import base64
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -24,9 +24,11 @@ TITLE_MIN_INTERVAL = 1.0
 
 
 def sanitize_title(text: str) -> str:
-    """Remove control characters (including ESC/BEL) from a title fragment."""
+    """Remove control characters (including ESC/BEL and C1 controls) from a title fragment."""
     cleaned = "".join(
-        " " if ch in "\r\n\t" else ch for ch in (text or "") if ch >= " " and ch != "\x7f"
+        " " if ch in "\r\n\t" else ch
+        for ch in (text or "")
+        if ch >= " " and not ("\x7f" <= ch <= "\x9f")
     )
     return " ".join(cleaned.split())
 
@@ -209,18 +211,21 @@ def notification_command(
         return None
     name = Path(exe).name.lower()
     if name == "notify-send":
-        return Notifier("notify-send", (exe, "-a", "spot", clean_title, clean_artist))
+        return Notifier("notify-send", (exe, "-a", "spot", "--", clean_title, clean_artist))
     if name == "powershell.exe":
-        # Windows toast through WSL interop; keep the command argument-only
-        # (no shell interpolation) and fall back cleanly if it fails.
+        # Pass UTF-8 base64 so track metadata can never break out of PowerShell quoting.
+        b64_title = base64.b64encode(clean_title.encode("utf-8")).decode("ascii")
+        b64_artist = base64.b64encode(clean_artist.encode("utf-8")).decode("ascii")
         script = (
             "[Windows.UI.Notifications.ToastNotificationManager, "
             "Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
             "$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
             "[Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
             "$nodes = $xml.GetElementsByTagName('text'); "
-            f"$nodes.Item(0).AppendChild($xml.CreateTextNode({shlex.quote(clean_title)})) | Out-Null; "
-            f"$nodes.Item(1).AppendChild($xml.CreateTextNode({shlex.quote(clean_artist)})) | Out-Null; "
+            f"$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64_title}')); "
+            f"$a = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64_artist}')); "
+            "$nodes.Item(0).AppendChild($xml.CreateTextNode($t)) | Out-Null; "
+            "$nodes.Item(1).AppendChild($xml.CreateTextNode($a)) | Out-Null; "
             "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
             "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('spot').Show($toast)"
         )
@@ -269,7 +274,7 @@ def send_notification(
         try:
             wait = getattr(proc, "wait", None)
             if callable(wait):
-                wait(timeout=5)
+                wait()
         except Exception:
             pass
 

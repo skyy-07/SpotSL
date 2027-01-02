@@ -4,6 +4,7 @@ Pure helpers with no Textual imports so they can be unit-tested directly.
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -145,6 +146,9 @@ _DURATION_TOKEN = re.compile(r"(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|m|min|mins
 _CLOCK_RE = re.compile(r"^(\d+):(\d{1,2})(?::(\d{1,2}))?$")
 
 
+_MAX_DURATION_SECONDS = 30 * 24 * 3600
+
+
 def parse_duration_seconds(spec: str) -> float | None:
     """Parse ``30m``, ``1h30m``, ``90s`` or ``1:30:00``; ``None`` if invalid."""
     text = spec.strip().lower()
@@ -183,7 +187,9 @@ def parse_duration_seconds(spec: str) -> float | None:
         matched = True
     if not matched or text[pos:].strip():
         return None
-    return total if total > 0 else None
+    if not math.isfinite(total) or total <= 0 or total > _MAX_DURATION_SECONDS:
+        return None
+    return total
 
 
 def parse_seek_seconds(spec: str) -> float | None:

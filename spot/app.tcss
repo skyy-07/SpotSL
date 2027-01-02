@@ -185,7 +185,6 @@ OptionList:focus > .option-list--option-highlighted {
     height: 1;
     padding: 0 2;
     background: #141b22;
-    border-bottom: solid #1e2833;
 }
 
 /* Status line ------------------------------------------------------------ */

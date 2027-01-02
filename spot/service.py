@@ -8,7 +8,8 @@ from __future__ import annotations
 import re
 import threading
 import time
-from typing import Any, Callable
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator
 from urllib.parse import unquote, urlsplit
 
 from . import selectors as S
@@ -25,7 +26,6 @@ class SpotifyService:
     def __init__(self, bridge: WindowsBridge | None = None) -> None:
         self.bridge = bridge or WindowsBridge()
         self._connected = False
-        self._focus_emulated = False
         self._control_lock = threading.RLock()
         self._log: Callable[[str], None] | None = None
 
@@ -47,22 +47,19 @@ class SpotifyService:
     def keepalive(self) -> bool:
         """Keep a backgrounded Web Player tab active so auto-advance keeps working.
 
-        Chromium throttles hidden tabs unless CDP keeps them focused/active.  We
-        enable focus emulation once and then evaluate a tiny page probe so CDP
-        activity continues periodically.  Best-effort: never raises.
+        Re-enables Chromium focus emulation on each keepalive tick so silent
+        CDP reconnects or Brave restarts never permanently drop it.
         """
         try:
             self._ensure()
         except Exception:
             return False
-        if not self._focus_emulated:
-            try:
-                self.bridge.call(
-                    "Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=5.0
-                )
-                self._focus_emulated = True
-            except Exception:
-                pass
+        try:
+            self.bridge.call(
+                "Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=5.0
+            )
+        except Exception:
+            pass
         try:
             self._eval(S.KEEPALIVE_JS)
             return True
@@ -637,6 +634,22 @@ class SpotifyService:
         except Exception:
             pass
 
+    @contextmanager
+    def _queue_for_source(self, source: str) -> Iterator[bool]:
+        """Ensure Spotify's Queue panel is open while operating on a queue row."""
+        if source != "queue":
+            yield True
+            return
+        ok, opened_by_us = self._ensure_queue_open()
+        try:
+            yield ok
+        finally:
+            if opened_by_us:
+                try:
+                    self.set_queue_open(False)
+                except Exception:
+                    pass
+
     def _open_context_menu(
         self, track: Track, index: int | None, source: str
     ) -> dict[str, Any]:
@@ -689,7 +702,9 @@ class SpotifyService:
         success: str,
         missing: str,
     ) -> ActionResult:
-        with self._control_lock:
+        with self._control_lock, self._queue_for_source(source) as q_ok:
+            if not q_ok:
+                return ActionResult(False, "Could not open Spotify's queue panel")
             opened = self._open_context_menu(track, index, source)
             if not opened.get("ok"):
                 return ActionResult(
@@ -734,7 +749,9 @@ class SpotifyService:
     def toggle_row_like(
         self, track: Track, index: int | None = None, source: str = "results"
     ) -> ActionResult:
-        with self._control_lock:
+        with self._control_lock, self._queue_for_source(source) as q_ok:
+            if not q_ok:
+                return ActionResult(False, "Could not open Spotify's queue panel")
             opened = self._open_context_menu(track, index, source)
             if not opened.get("ok"):
                 return ActionResult(
@@ -776,7 +793,9 @@ class SpotifyService:
         name = playlist_title.strip()
         if not name:
             return ActionResult(False, "Choose a playlist first")
-        with self._control_lock:
+        with self._control_lock, self._queue_for_source(source) as q_ok:
+            if not q_ok:
+                return ActionResult(False, "Could not open Spotify's queue panel")
             opened = self._open_context_menu(track, index, source)
             if not opened.get("ok"):
                 return ActionResult(
@@ -829,7 +848,9 @@ class SpotifyService:
         if label not in ("album", "artist"):
             raise SpotifyError("Unknown related page")
         pattern = r"^Go to album$" if label == "album" else r"^Go to artist$"
-        with self._control_lock:
+        with self._control_lock, self._queue_for_source(source) as q_ok:
+            if not q_ok:
+                raise SpotifyError("Could not open Spotify's queue panel")
             try:
                 before = str((self._eval(S.LOCATION_JS) or {}).get("path") or "")
             except BridgeError:
@@ -911,8 +932,10 @@ class SpotifyService:
             try:
                 try:
                     before = self._queue_snapshot()
-                except Exception:
-                    before = []
+                except Exception as exc:
+                    return ActionResult(
+                        False, f"Could not read Spotify's queue: {exc}"
+                    )
                 opened = self._open_context_menu(track, index, "queue")
                 if not opened.get("ok"):
                     return ActionResult(
@@ -979,8 +1002,10 @@ class SpotifyService:
             try:
                 try:
                     before = self._queue_snapshot()
-                except Exception:
-                    before = []
+                except Exception as exc:
+                    return ActionResult(
+                        False, f"Could not read Spotify's queue: {exc}"
+                    )
                 raw = self._eval(
                     S.queue_move_row_js(track.title, track.artist, index, delta)
                 )
@@ -995,7 +1020,9 @@ class SpotifyService:
                         after = self._queue_snapshot()
                     except Exception:
                         return None
-                    return after if after != before else None
+                    if after == before or len(after) != len(before):
+                        return None
+                    return after
 
                 after = self._wait_for(moved, 2.5, 0.2)
                 if not isinstance(after, list):

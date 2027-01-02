@@ -79,7 +79,7 @@ KEY_ALIASES = {
 }
 
 _KEY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_+:/?.,=<>-]+$")
-_HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 COVER_PROTOCOLS = ("outline", "halfblock", "sixel")
 

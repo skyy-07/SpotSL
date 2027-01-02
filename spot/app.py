@@ -663,12 +663,12 @@ class NowPlayingScreen(ModalScreen[None]):
             if not state.logged_in:
                 status = state.error or "Waiting for Spotify login in the Brave window…"
                 status_style = WARN
-            elif not state.has_track:
-                status = "Nothing playing yet - press / to search in the main view."
-                status_style = MUTED
             elif state.ad_playing:
                 status = "Ad playing  ·  skip, seek and like are paused during the break"
                 status_style = WARN
+            elif not state.has_track:
+                status = "Nothing playing yet - press / to search in the main view."
+                status_style = MUTED
             else:
                 play_state = "▶ Playing" if state.playing else "⏸ Paused"
                 status = f"{play_state}  ·  {state.position_text} / {state.duration_text}"
@@ -1481,6 +1481,9 @@ class SpotApp(App[None]):
         if self.state.logged_in:
             self.startup_stage = "ready"
             self._set_startup(None)
+        elif not self._connected:
+            self.startup_stage = "offline"
+            self._set_startup("⚠ Offline — retrying connection to Brave...")
         else:
             self.startup_stage = "login"
             self._set_startup("⏳ 3/4 Waiting for Spotify login in the Brave window...")
@@ -1754,7 +1757,6 @@ class SpotApp(App[None]):
                 self.query_one("#eq", Static).update(self._eq_text(0.0))
             except Exception:
                 pass
-            self._paint_progress()
 
         # Cover art + outline animation ------------------------------------------
         try:
@@ -1805,6 +1807,15 @@ class SpotApp(App[None]):
             self._playback_error_retries = 0
             return
         self._set_playback_banner(f"⚠ Spotify playback error: {error}")
+        if not state.logged_in or state.ad_playing:
+            return
+        # Cooldown prevents a lingering toast from skipping the next healthy track.
+        now = time.monotonic()
+        if (
+            self._playback_error_key[2] == error
+            and now - getattr(self, "_playback_error_skip_at", 0.0) < 5.0
+        ):
+            return
         key = (state.title, state.artist, error)
         if key == self._playback_error_key:
             return
@@ -1816,6 +1827,7 @@ class SpotApp(App[None]):
             )
             return
         self._playback_error_retries += 1
+        self._playback_error_skip_at = now
         self._set_status(
             f"Spotify said “{error}”. Trying the next track...", "warn"
         )
@@ -1835,11 +1847,8 @@ class SpotApp(App[None]):
         if isinstance(result, ActionResult):
             if result.ok:
                 self._set_status("Skipped to the next track after a playback error.", "ok")
-                await self._refresh_state_once()
             else:
                 self._set_status(result.message, "warn")
-        else:
-            await self._refresh_state_once()
 
     # -- title / cover / animation ------------------------------------------------
     def _paint_title(self) -> None:
@@ -2019,7 +2028,12 @@ class SpotApp(App[None]):
             if results.display and self.view_tracks:
                 count = results.option_count
                 for idx, track in enumerate(self.view_tracks[:count]):
-                    results.replace_option_prompt_at_index(idx, self._track_prompt(track, idx))
+                    orig = (
+                        self._view_row_indices[idx]
+                        if idx < len(self._view_row_indices)
+                        else idx
+                    )
+                    results.replace_option_prompt_at_index(idx, self._track_prompt(track, orig))
                 results.refresh()
         except Exception:
             pass
@@ -2029,7 +2043,12 @@ class SpotApp(App[None]):
                 if queue.display:
                     count = queue.option_count
                     for idx, track in enumerate(self._queue_visible_tracks[:count]):
-                        queue.replace_option_prompt_at_index(idx, self._track_prompt(track, idx))
+                        orig = (
+                            self._queue_view_indices[idx]
+                            if idx < len(self._queue_view_indices)
+                            else idx
+                        )
+                        queue.replace_option_prompt_at_index(idx, self._track_prompt(track, orig))
                     queue.refresh()
         except Exception:
             pass
@@ -2305,7 +2324,8 @@ class SpotApp(App[None]):
     ) -> None:
         self.view = view
         self.search_type = "all"
-        self._reset_filter_state()
+        if self._filter_target == "results":
+            self._reset_filter_state()
         self.query_one("#view-title", Static).update(
             Text(view.title or "Spotify", style=f"bold {TEXT}")
         )
@@ -2328,7 +2348,8 @@ class SpotApp(App[None]):
     def _show_view_error(self, title: str, message: str) -> None:
         self.view = ViewState(title=title, subtitle="", rows=[], source="")
         self.search_type = "all"
-        self._reset_filter_state()
+        if self._filter_target == "results":
+            self._reset_filter_state()
         self._view_loading = False
         self.query_one("#view-title", Static).update(Text(title, style=f"bold {TEXT}"))
         self.query_one("#view-subtitle", Static).update(Text("", style=MUTED))
@@ -2342,6 +2363,9 @@ class SpotApp(App[None]):
             return
         if record:
             self._record_search(q)
+        if not self._restoring_session:
+            self._pending_library_restore = None
+            self._pending_focus = ""
         self._last_view_meta = {"kind": "search", "query": q}
         if not self._restoring_session:
             self._save_session()
@@ -2390,6 +2414,9 @@ class SpotApp(App[None]):
 
     def _open_library_item(self, item: LibraryItem) -> None:
         if not self._restoring_session:
+            self._pending_library_restore = None
+            if not getattr(self, "_in_library_restore", False):
+                self._pending_focus = ""
             self._last_view_meta = {
                 "kind": "library",
                 "title": item.title,
@@ -2579,14 +2606,17 @@ class SpotApp(App[None]):
         return True
 
     # -- queue ------------------------------------------------------------------
-    def _toggle_queue_visible(self, visible: bool | None = None) -> None:
+    def _toggle_queue_visible(
+        self, visible: bool | None = None, *, persist: bool = True
+    ) -> None:
         want = (not self.queue_visible) if visible is None else bool(visible)
         if want == self.queue_visible:
             return
         self.queue_visible = want
-        self._queue_choice_touched = True
-        if not self._restoring_session:
-            self._save_session()
+        if persist:
+            self._queue_choice_touched = True
+            if not self._restoring_session:
+                self._save_session()
         panel = self.query_one("#queue-panel")
         panel.display = want
         if want:
@@ -2598,6 +2628,8 @@ class SpotApp(App[None]):
             self._set_status("Opening queue...", "info")
             self._spawn(self._sync_spotify_queue(True))
         else:
+            if self._filter_target == "queue":
+                self._clear_active_filter()
             self._queue_pinned_narrow = False
             self.queue_tracks = []
             self._spawn(self._sync_spotify_queue(False))
@@ -2690,16 +2722,9 @@ class SpotApp(App[None]):
     @on(Input.Changed, "#search")
     def _on_search_changed(self, event: Input.Changed) -> None:
         # Typing manually leaves history browsing mode; programmatic history
-        # navigation keeps the current index.
-        if (
-            self._history_index is not None
-            and 0 <= self._history_index < len(self.search_history)
-            and event.value == self.search_history[self._history_index]
-        ):
-            return
-        if not self._history_setting:
-            self._history_index = None
-            self._history_draft = event.value
+        # navigation is wrapped in search.prevent(Input.Changed).
+        self._history_index = None
+        self._history_draft = event.value
 
     @on(Input.Changed, "#filter")
     def _on_filter_changed(self, event: Input.Changed) -> None:
@@ -3594,21 +3619,15 @@ class SpotApp(App[None]):
             idx = self._history_index + step
             if idx >= len(self.search_history):
                 self._history_index = None
-                self._history_setting = True
-                try:
+                with search.prevent(Input.Changed):
                     search.value = self._history_draft
                     search.cursor_position = len(search.value)
-                finally:
-                    self._history_setting = False
                 return
             idx = max(0, idx)
         self._history_index = idx
-        self._history_setting = True
-        try:
+        with search.prevent(Input.Changed):
             search.value = self.search_history[idx]
             search.cursor_position = len(search.value)
-        finally:
-            self._history_setting = False
 
     def _current_panel_id(self) -> str:
         focused = self.focused
@@ -3646,6 +3665,8 @@ class SpotApp(App[None]):
             return
         try:
             state = self._build_session_state()
+            if state == self._session:
+                return
             if save_session(state):
                 self._session = state
         except Exception:
@@ -3700,7 +3721,11 @@ class SpotApp(App[None]):
                 "subtitle": found.subtitle,
                 "count": found.count,
             }
-            self._open_library_item(found)
+            self._in_library_restore = True
+            try:
+                self._open_library_item(found)
+            finally:
+                self._in_library_restore = False
             return True
         if self._library_loaded:
             self._pending_library_restore = None
@@ -4129,6 +4154,12 @@ class SpotApp(App[None]):
     def _start_sleep_timer(
         self, mode: str, *, seconds: float | None = None, label: str = ""
     ) -> None:
+        if mode == "queue" and not self.queue_tracks:
+            self._set_status(
+                "Open the queue panel (u) so spot can see the end of the queue first.",
+                "warn",
+            )
+            return
         self._stop_sleep_task()
         self._sleep_mode = mode
         self._sleep_deadline = (
@@ -4653,7 +4684,7 @@ class SpotApp(App[None]):
         self._apply_responsive(width, event.size.height)
         if width < 104:
             if self.queue_visible and not self._queue_pinned_narrow:
-                self._toggle_queue_visible(False)
+                self._toggle_queue_visible(False, persist=False)
         else:
             self._queue_pinned_narrow = False
         self._render_bars()
