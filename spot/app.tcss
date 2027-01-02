@@ -262,6 +262,14 @@ OptionList:focus > .option-list--option-highlighted {
     color: #8b98a5;
 }
 
+#sleep-badge {
+    width: auto;
+    height: 2;
+    margin-right: 2;
+    content-align: right middle;
+    color: #f5c451;
+}
+
 #seek-row {
     height: 1;
     margin-top: 1;
@@ -433,6 +441,53 @@ ChoiceScreen {
 }
 
 #choice-hint {
+    height: 1;
+    margin-top: 1;
+    color: #7f8c99;
+}
+
+/* Command palette --------------------------------------------------------- */
+CommandPaletteScreen {
+    align: center middle;
+    background: #05090d;
+}
+
+#palette-panel {
+    width: 72;
+    height: auto;
+    max-height: 80%;
+    padding: 1 2;
+    background: #111920;
+    border: round #1db954;
+}
+
+#palette-label {
+    height: 1;
+    margin-bottom: 1;
+}
+
+#palette-input {
+    height: 3;
+    margin-bottom: 1;
+    border: tall #24303c;
+    background: #121a22;
+    color: #f2f5f7;
+}
+
+#palette-input:focus {
+    border: tall #1db954;
+    background: #141f25;
+}
+
+#palette-options {
+    height: auto;
+    max-height: 14;
+    background: transparent;
+    border: none;
+    padding: 0;
+}
+
+#palette-hint {
     height: 1;
     margin-top: 1;
     color: #7f8c99;

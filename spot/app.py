@@ -10,7 +10,9 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from rich.text import Text
@@ -23,6 +25,8 @@ from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .clipboard import copy_text
+from .config import Config, ThemeConfig, load_config
+from .cover_cache import set_default_cover_cache
 from .cover import (
     COVER_COLS,
     COVER_ROWS,
@@ -39,9 +43,18 @@ from .sixel import (
     detect_sixel_support,
     encode_sixel,
     is_sixel_enabled,
+    set_default_cover_protocol,
     set_sixel_enabled,
 )
 from .models import ActionResult, LibraryItem, PlayerState, QueueState, Track, ViewState
+from .palette import (
+    COMMANDS,
+    PaletteCommand,
+    filter_commands,
+    parse_duration_seconds,
+    parse_seek_seconds,
+    split_query,
+)
 from .parse import clamp
 from .service import SpotifyError, SpotifyService
 
@@ -64,6 +77,88 @@ STATUS_STYLES = {
     "warn": WARN,
     "error": ERROR,
 }
+
+_DEFAULT_THEME = ThemeConfig()
+
+
+def _apply_theme_globals(theme: ThemeConfig) -> None:
+    """Update the palette globals used by Rich Text styles in the UI."""
+    global BG, PANEL, BORDER, TEXT, MUTED, DIM, GREEN, GREEN_BRIGHT, BAR_BG
+    global STATUS_STYLES, WARN, ERROR
+    BG = theme.background
+    PANEL = theme.panel
+    BORDER = theme.border
+    TEXT = theme.text
+    MUTED = theme.muted
+    DIM = mix_hex(theme.muted, theme.background, 0.55)
+    GREEN = theme.green
+    GREEN_BRIGHT = theme.green_bright
+    BAR_BG = mix_hex(theme.border, theme.panel, 0.25)
+    # Semantic warning/error colours stay legible on light or dark themes.
+    WARN = "#f5c451"
+    ERROR = "#ff6b6b"
+    STATUS_STYLES = {
+        "info": mix_hex(theme.text, theme.muted, 0.55),
+        "ok": theme.green_bright,
+        "warn": WARN,
+        "error": ERROR,
+    }
+
+
+def _theme_css(base_css: str, theme: ThemeConfig) -> str:
+    """Rewrite the default CSS palette with user theme colours."""
+    bg = theme.background
+    panel = theme.panel
+    border = theme.border
+    text = theme.text
+    muted = theme.muted
+    green = theme.green
+    green_bright = theme.green_bright
+    replacements = {
+        # backgrounds
+        "#0a0f14": bg,
+        "#05090d": mix_hex(bg, "#000000", 0.35),
+        "#0f151c": mix_hex(panel, bg, 0.25),
+        "#10161d": panel,
+        "#111920": panel,
+        "#121a22": mix_hex(panel, bg, 0.35),
+        "#141f25": mix_hex(panel, bg, 0.12),
+        "#141b22": mix_hex(panel, bg, 0.18),
+        "#0d1319": mix_hex(panel, bg, 0.45),
+        "#17212a": mix_hex(panel, text, 0.07),
+        "#18222c": mix_hex(panel, text, 0.10),
+        "#1c2732": mix_hex(panel, text, 0.13),
+        "#1b3a2b": mix_hex(panel, green, 0.24),
+        "#143324": mix_hex(panel, green, 0.30),
+        "#24303a": mix_hex(border, panel, 0.55),
+        # borders / separators
+        "#1e2833": border,
+        "#22303c": border,
+        "#24303c": border,
+        "#2b3947": mix_hex(border, text, 0.18),
+        "#2c3945": border,
+        # text
+        "#e6edf3": text,
+        "#f2f5f7": text,
+        "#ffffff": text,
+        "#cfd8e3": mix_hex(text, muted, 0.35),
+        "#8b98a5": muted,
+        "#7f8c99": muted,
+        "#9aa7b4": mix_hex(text, muted, 0.55),
+        "#46525e": mix_hex(muted, panel, 0.40),
+        "#5a6672": mix_hex(muted, panel, 0.50),
+        # accents
+        "#1db954": green,
+        "#1ed760": green_bright,
+        "#149c47": mix_hex(green, bg, 0.15),
+    }
+    # Single pass so a colour produced by one replacement can never be
+    # re-replaced by another token (relevant for light/inverted themes).
+    return re.sub(
+        r"#[0-9a-fA-F]{6}",
+        lambda m: replacements.get(m.group(0).lower(), m.group(0)),
+        base_css,
+    )
 
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 EQ_BARS = "▁▂▃▄▅▆▇█"
@@ -108,6 +203,7 @@ HELP_ITEMS = [
     ("f", "Quick-filter the focused list (Esc clears)"),
     ("1-6 / t", "Search result type tabs: All/Songs/Albums/Artists/Playlists/Episodes"),
     ("p", "Jump to the now-playing row in the open list"),
+    (":", "Open the command palette (volume, seek, sleep, search, ...)"),
     ("F5", "Refresh Your Library from Spotify"),
     ("← / →", "Seek back / forward 5 seconds"),
     ("l", "Like / unlike the current track"),
@@ -207,6 +303,161 @@ class ChoiceScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class CommandPaletteScreen(ModalScreen[tuple[str, str] | None]):
+    """Fuzzy command palette opened with ``:``."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=False),
+    ]
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._matches: list[PaletteCommand] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="palette-panel"):
+            yield Static(_panel_label("COMMANDS"), id="palette-label")
+            yield Input(
+                placeholder="Type a command (e.g. volume 40, sleep 30m, search daft punk)...",
+                id="palette-input",
+            )
+            yield OptionList(id="palette-options")
+            yield Static("", id="palette-hint")
+
+    def on_mount(self) -> None:
+        self._refresh_matches("")
+        try:
+            self.query_one("#palette-input", Input).focus()
+        except Exception:
+            pass
+
+    def _refresh_matches(self, query: str) -> None:
+        self._matches = filter_commands(query)
+        try:
+            ol = self.query_one("#palette-options", OptionList)
+            ol.clear_options()
+            if self._matches:
+                ol.add_options(
+                    [
+                        Option(
+                            Text.assemble(
+                                (cmd.title, f"bold {TEXT}"),
+                                ("  ", MUTED),
+                                (cmd.usage, MUTED),
+                            ),
+                            id=cmd.id,
+                        )
+                        for cmd in self._matches
+                    ]
+                )
+                ol.display = True
+                ol.highlighted = 0
+            else:
+                ol.display = False
+                hint = self.query_one("#palette-hint", Static)
+                hint.update(Text("No matching commands. Esc cancels.", style=MUTED))
+        except Exception:
+            pass
+        self._update_hint()
+
+    def _current_command(self) -> PaletteCommand | None:
+        if not self._matches:
+            return None
+        try:
+            ol = self.query_one("#palette-options", OptionList)
+            idx = ol.highlighted
+        except Exception:
+            idx = 0
+        if idx is None or not (0 <= idx < len(self._matches)):
+            return self._matches[0]
+        return self._matches[idx]
+
+    def _update_hint(self) -> None:
+        cmd = self._current_command()
+        try:
+            hint = self.query_one("#palette-hint", Static)
+        except Exception:
+            return
+        if cmd is None:
+            hint.update(Text("Esc cancel", style=MUTED))
+            return
+        hint.update(
+            Text(
+                f"{cmd.usage} — {cmd.description}   (Enter run · Esc cancel)",
+                style=MUTED,
+            )
+        )
+
+    @on(Input.Changed, "#palette-input")
+    def _on_input_changed(self, event: Input.Changed) -> None:
+        event.stop()
+        self._refresh_matches(event.value)
+
+    @on(OptionList.OptionHighlighted, "#palette-options")
+    def _on_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        event.stop()
+        self._update_hint()
+
+    @on(OptionList.OptionSelected, "#palette-options")
+    def _on_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        try:
+            raw = self.query_one("#palette-input", Input).value
+        except Exception:
+            raw = ""
+        self._submit(raw, event.option.id)
+
+    @on(Input.Submitted, "#palette-input")
+    def _on_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        cmd = self._current_command()
+        self._submit(event.value, cmd.id if cmd is not None else None)
+
+    def _submit(self, raw: str, forced_id: str | None) -> None:
+        query = raw.strip()
+        if forced_id is None:
+            if query:
+                self.dismiss(("", query))
+            return
+        command = next((c for c in COMMANDS if c.id == forced_id), None)
+        if command is None:
+            return
+        args = self._args_for(command, query)
+        self.dismiss((command.id, args))
+
+    @staticmethod
+    def _args_for(command: PaletteCommand, query: str) -> str:
+        if not command.takes_args or not query:
+            return ""
+        lower = query.lower()
+        for name in (command.title, *command.aliases):
+            prefix = name.lower()
+            if lower == prefix:
+                return ""
+            if lower.startswith(prefix + " "):
+                return query[len(prefix) :].strip()
+        return split_query(query)[1]
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key not in ("down", "up"):
+            return
+        try:
+            ol = self.query_one("#palette-options", OptionList)
+        except Exception:
+            return
+        if not self._matches:
+            return
+        event.stop()
+        event.prevent_default()
+        current = ol.highlighted if ol.highlighted is not None else 0
+        step = 1 if event.key == "down" else -1
+        ol.highlighted = (current + step) % len(self._matches)
+        self._update_hint()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 def _load_cover_result(
     url: str, cols: int, rows: int
 ) -> tuple[list[list[tuple[int, int, int]]], str | None]:
@@ -269,7 +520,12 @@ class NowPlayingScreen(ModalScreen[None]):
         with Vertical(id="np-panel"):
             yield Static(_panel_label("NOW PLAYING"), id="np-label")
             with Horizontal(id="np-cover-row"):
-                yield CoverArt(COVER_COLS, COVER_ROWS, id="np-cover")
+                yield CoverArt(
+                    COVER_COLS,
+                    COVER_ROWS,
+                    id="np-cover",
+                    animations=getattr(self.app, "animations_enabled", True),
+                )
             yield Static("", id="np-title-large")
             yield Static("", id="np-artist-large")
             yield Static("", id="np-progress")
@@ -759,27 +1015,28 @@ class SpotApp(App[None]):
     TITLE = "spot"
 
     BINDINGS = [
-        Binding("space", "play_pause", "Play/Pause", show=True),
-        Binding("n", "next_track", "Next", show=True),
-        Binding("b", "previous_track", "Prev", show=True),
-        Binding("slash", "focus_search", "Search", show=True),
-        Binding("l", "like", "Like", show=True),
-        Binding("s", "shuffle", "Shuffle", show=True),
-        Binding("r", "repeat", "Repeat", show=True),
-        Binding("u", "toggle_queue", "Queue", show=True),
-        Binding("m", "mute", "Mute", show=True),
-        Binding("plus,equals_sign", "volume_up", "Vol+", show=False),
-        Binding("minus", "volume_down", "Vol-", show=False),
+        Binding("space", "play_pause", "Play/Pause", show=True, id="play_pause"),
+        Binding("n", "next_track", "Next", show=True, id="next_track"),
+        Binding("b", "previous_track", "Prev", show=True, id="previous_track"),
+        Binding("slash", "focus_search", "Search", show=True, id="focus_search"),
+        Binding("l", "like", "Like", show=True, id="like"),
+        Binding("s", "shuffle", "Shuffle", show=True, id="shuffle"),
+        Binding("r", "repeat", "Repeat", show=True, id="repeat"),
+        Binding("u", "toggle_queue", "Queue", show=True, id="toggle_queue"),
+        Binding("m", "mute", "Mute", show=True, id="mute"),
+        Binding("plus,equals_sign", "volume_up", "Vol+", show=False, id="volume_up"),
+        Binding("minus", "volume_down", "Vol-", show=False, id="volume_down"),
         Binding("left", "seek_back", "Seek -5s", show=False),
         Binding("right", "seek_forward", "Seek +5s", show=False),
-        Binding("c", "cover", "Cover", show=True),
-        Binding("y", "lyrics", "Lyrics", show=True),
-        Binding("question_mark", "help", "Help", show=True),
-        Binding("ctrl+r", "refresh_player", "Refresh", show=False),
+        Binding("c", "cover", "Cover", show=True, id="cover"),
+        Binding("y", "lyrics", "Lyrics", show=True, id="lyrics"),
+        Binding("question_mark", "help", "Help", show=True, id="help"),
+        Binding("colon", "command_palette", "Commands", show=False, id="command_palette"),
+        Binding("ctrl+r", "refresh_player", "Refresh", show=False, id="refresh_player"),
         Binding("f5", "refresh_library", "Refresh library", show=False),
-        Binding("f", "quick_filter", "Filter", show=False),
+        Binding("f", "quick_filter", "Filter", show=False, id="quick_filter"),
         Binding("p", "jump_now_playing", "Now playing", show=False),
-        Binding("a", "context_menu", "Actions", show=False),
+        Binding("a", "context_menu", "Actions", show=False, id="context_menu"),
         Binding("d", "queue_remove_row", "Remove from queue", show=False),
         Binding("delete", "queue_remove_row", "Remove from queue", show=False),
         Binding("shift+up,ctrl+up", "queue_move_up", "Move queue row up", show=False),
@@ -801,7 +1058,7 @@ class SpotApp(App[None]):
         Binding("pagedown", "list_page_down", "Page down", show=False),
         Binding("home", "list_home", "First", show=False),
         Binding("end", "list_end", "Last", show=False),
-        Binding("q", "quit_app", "Quit", show=True),
+        Binding("q", "quit_app", "Quit", show=True, id="quit_app"),
         Binding("escape", "escape", "Back", show=False),
     ]
 
@@ -809,15 +1066,46 @@ class SpotApp(App[None]):
         self,
         service: Any | None = None,
         *,
-        poll_interval: float = 1.0,
+        poll_interval: float | None = None,
         connect_retry: float = 2.0,
         keepalive_interval: float = 15.0,
+        config: Config | None = None,
     ) -> None:
+        cfg = config if config is not None else load_config()
+        self.config = cfg
+        self.config_warnings = list(cfg.warnings)
+        _apply_theme_globals(cfg.theme)
+        set_default_cover_protocol(cfg.behavior.cover_protocol)
+        set_default_cover_cache(cfg.behavior.cover_cache)
+        try:
+            base_css = Path(__file__).with_name("app.tcss").read_text(encoding="utf-8")
+        except OSError:
+            base_css = ""
+        if base_css:
+            self.CSS_PATH = None
+            self.CSS = _theme_css(base_css, cfg.theme)
         super().__init__()
+        if poll_interval is None:
+            poll_interval = cfg.behavior.poll_interval
         self.service = service if service is not None else SpotifyService()
         self.poll_interval = poll_interval
         self.connect_retry = connect_retry
         self.keepalive_interval = keepalive_interval
+        self.animations_enabled = cfg.behavior.animations
+        animations_env = os.environ.get("SPOT_ANIMATIONS", "").strip().lower()
+        if animations_env:
+            self.animations_enabled = animations_env not in ("0", "false", "no", "off")
+        self.terminal_title_enabled = cfg.behavior.terminal_title
+        self.notifications_enabled = cfg.behavior.notifications
+        self._config_queue_pending = cfg.behavior.queue_visible
+        self._sidebar_default_visible = cfg.behavior.sidebar_visible
+        self._palette_return_focus: Any | None = None
+        self._sleep_mode: str | None = None
+        self._sleep_deadline: float | None = None
+        self._sleep_task: asyncio.Task[Any] | None = None
+        self._sleep_label = ""
+        self._sleep_track_key: tuple[str, str] = ("", "")
+        self._sleep_had_track: bool = False
         self.state = PlayerState()
         self.library_items: list[LibraryItem] = []
         self.view = ViewState(
@@ -880,6 +1168,10 @@ class SpotApp(App[None]):
         self._anim_clock = 0.0
         self._now_marker: tuple[str, str] = ("", "")
         self._last_playing: bool = False
+        try:
+            self.set_keymap(dict(cfg.keys))
+        except Exception:
+            pass
 
     # -- layout ----------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -917,7 +1209,12 @@ class SpotApp(App[None]):
         yield Static("Connecting to Brave...", id="status")
         with Vertical(id="player"):
             with Horizontal(id="player-main"):
-                yield CoverArt(COVER_COLS, COVER_ROWS, id="cover")
+                yield CoverArt(
+                    COVER_COLS,
+                    COVER_ROWS,
+                    id="cover",
+                    animations=self.animations_enabled,
+                )
                 with Vertical(id="player-right"):
                     with Horizontal(id="player-top"):
                         with Vertical(id="np-info"):
@@ -925,6 +1222,7 @@ class SpotApp(App[None]):
                                 yield Static("", id="eq")
                                 yield Static("Nothing playing", id="np-title")
                             yield Static("", id="np-artist")
+                        yield Static("", id="sleep-badge")
                         yield Static("", id="np-flags")
                     with Horizontal(id="seek-row"):
                         yield Static("0:00", id="pos", classes="time")
@@ -948,15 +1246,31 @@ class SpotApp(App[None]):
     async def on_mount(self) -> None:
         self.query_one("#queue-panel").display = False
         self.query_one("#playback-banner").display = False
+        self.query_one("#sleep-badge").display = False
+        if not self._sidebar_default_visible:
+            self.query_one("#sidebar").display = False
         self._set_conn("warn", "● Starting...")
         self._set_status("Connecting to Brave...", "info")
+        for warning in self.config_warnings:
+            try:
+                self.log.warning(f"config: {warning}")
+            except Exception:
+                pass
+        if self.config_warnings:
+            self._set_status(f"Config warning: {self.config_warnings[0]}", "warn")
         self.startup_stage = "starting"
         self._set_startup("⏳ 1/4 Starting Brave...")
         self._show_view(self.view)
         self.query_one("#results", OptionList).focus()
         self._apply_responsive(self.size.width, self.size.height)
         self._render_bars(snap=True)
-        self._anim_timer = self.set_interval(ANIM_INTERVAL, self._anim_tick)
+        if self.animations_enabled:
+            self._anim_timer = self.set_interval(ANIM_INTERVAL, self._anim_tick)
+        else:
+            try:
+                self.query_one("#eq", Static).update(self._eq_text(0.0))
+            except Exception:
+                pass
         self._spawn(self._bootstrap())
 
     # -- task helpers ----------------------------------------------------------
@@ -1203,6 +1517,19 @@ class SpotApp(App[None]):
                         "Connected. Press / to search, or ? for shortcuts.", "ok"
                     )
                 self._invalidate_library()
+                if self.config_warnings and self._status_kind in (
+                    "idle",
+                    "conn",
+                    "login",
+                    "info",
+                    "ok",
+                ):
+                    self._set_status(
+                        f"Config warning: {self.config_warnings[0]}", "warn"
+                    )
+                if self._config_queue_pending and not self.queue_visible:
+                    self._config_queue_pending = False
+                    self._toggle_queue_visible(True)
         else:
             self._set_conn("warn", "● Waiting for login")
             if self.startup_stage in ("idle", "starting", "bridge"):
@@ -1231,6 +1558,7 @@ class SpotApp(App[None]):
         playing_changed = state.has_track and state.playing != previous.playing
         if track_changed:
             self._title_flash = 1.0
+        self._maybe_sleep_on_state(state, track_changed)
         self._paint_title()
         self.query_one("#np-artist", Static).update(Text(artist_text, style=MUTED))
 
@@ -1311,7 +1639,13 @@ class SpotApp(App[None]):
         else:
             vol_label = f"{int(round(state.volume * 100))}%"
         self.query_one("#vol-label", Static).update(Text(vol_label, style=MUTED))
-        self._render_bars()
+        self._render_bars(snap=not self.animations_enabled)
+        if not self.animations_enabled:
+            try:
+                self.query_one("#eq", Static).update(self._eq_text(0.0))
+            except Exception:
+                pass
+            self._paint_progress()
 
         # Cover art + outline animation ------------------------------------------
         try:
@@ -1536,7 +1870,7 @@ class SpotApp(App[None]):
         except Exception:
             return
         target_seek, target_vol = self._target_ratios()
-        if snap or not self._bars_ready:
+        if snap or not self._bars_ready or not self.animations_enabled:
             self._seek_shown = target_seek
             self._vol_shown = target_vol
             self._bars_ready = True
@@ -1592,7 +1926,7 @@ class SpotApp(App[None]):
             pass
 
     def _anim_tick(self) -> None:
-        if self._stopping:
+        if self._stopping or not self.animations_enabled:
             return
         dt = ANIM_INTERVAL
         self._anim_clock += dt
@@ -3007,6 +3341,472 @@ class SpotApp(App[None]):
             f"Now playing “{self.state.title}” is not in this list.", "warn"
         )
 
+    # -- command palette ---------------------------------------------------------
+    def action_command_palette(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        if len(self.screen_stack) > 1:
+            return
+        self._palette_return_focus = self.focused
+        self.push_screen(CommandPaletteScreen(), callback=self._on_palette_closed)
+
+    def _on_palette_closed(self, result: tuple[str, str] | None) -> None:
+        target = self._palette_return_focus
+        self._palette_return_focus = None
+        if target is not None:
+            try:
+                if getattr(target, "is_mounted", False) and getattr(target, "display", True):
+                    target.focus()
+                else:
+                    self._focus_list("results")
+            except Exception:
+                pass
+        if result is None:
+            return
+        cmd_id, args = result
+        if not cmd_id:
+            self._set_status(f'No matching command for “{args}”.', "warn")
+            return
+        self._execute_palette_command(cmd_id, args)
+
+    def _execute_palette_command(self, cmd_id: str, args: str) -> None:
+        arg = args.strip()
+        if cmd_id == "play_pause":
+            self.action_play_pause()
+        elif cmd_id == "next_track":
+            self.action_next_track()
+        elif cmd_id == "previous_track":
+            self.action_previous_track()
+        elif cmd_id == "like":
+            self.action_like()
+        elif cmd_id == "shuffle":
+            mode = arg.lower()
+            if not mode:
+                self.action_shuffle()
+            elif mode in ("off", "on", "smart"):
+                self._set_shuffle_mode(mode)
+            else:
+                self._set_status("Usage: shuffle [off|on|smart]", "warn")
+        elif cmd_id == "repeat":
+            mode = arg.lower()
+            if not mode:
+                self.action_repeat()
+            elif mode in ("off", "all", "one"):
+                self._set_repeat_mode(mode)
+            else:
+                self._set_status("Usage: repeat [off|all|one]", "warn")
+        elif cmd_id == "volume":
+            self._palette_volume(arg)
+        elif cmd_id == "seek":
+            self._palette_seek(arg)
+        elif cmd_id == "sleep":
+            self._apply_sleep_spec(arg)
+        elif cmd_id == "search":
+            if not arg:
+                self._set_status("Usage: search <query>", "warn")
+                return
+            try:
+                self.query_one("#search", Input).value = arg
+            except Exception:
+                pass
+            self._submit_search(arg)
+        elif cmd_id == "play_liked":
+            self._palette_play_liked()
+        elif cmd_id == "open_queue":
+            self.action_toggle_queue()
+        elif cmd_id == "open_cover":
+            self.action_cover()
+        elif cmd_id == "open_lyrics":
+            self.action_lyrics()
+        elif cmd_id == "quick_filter":
+            self.action_quick_filter()
+        elif cmd_id == "context_menu":
+            self.action_context_menu()
+        elif cmd_id == "refresh_player":
+            self.action_refresh_player()
+        elif cmd_id == "refresh_library":
+            self.action_refresh_library()
+        elif cmd_id == "mute":
+            self.action_mute()
+        elif cmd_id == "help":
+            self.action_help()
+        elif cmd_id == "quit":
+            self._spawn(self.action_quit_app())
+        else:
+            self._set_status(f"Unknown command: {cmd_id}", "warn")
+
+    def _palette_volume(self, arg: str) -> None:
+        value = arg.strip().lower()
+        if value in ("up", "+", "raise"):
+            self.action_volume_up()
+            return
+        if value in ("down", "-", "lower"):
+            self.action_volume_down()
+            return
+        if not value:
+            self._set_status("Usage: volume <0-100|up|down>", "warn")
+            return
+        if value.endswith("%"):
+            value = value[:-1].strip()
+        try:
+            percent = float(value)
+        except ValueError:
+            self._set_status("Usage: volume <0-100|up|down>", "warn")
+            return
+        if not (0.0 <= percent <= 100.0):
+            self._set_status("Volume must be between 0 and 100.", "warn")
+            return
+        if not self._logged_in():
+            return
+        if not self.state.volume_available:
+            self._set_status("Volume control is not available right now.", "warn")
+            return
+        ratio = percent / 100.0
+        self._run_action("Volume", lambda: self.service.set_volume(ratio))
+
+    def _palette_seek(self, arg: str) -> None:
+        if not arg.strip():
+            self._set_status("Usage: seek <mm:ss|seconds>", "warn")
+            return
+        seconds = parse_seek_seconds(arg)
+        if seconds is None:
+            self._set_status("Usage: seek <mm:ss|seconds> (e.g. seek 1:30)", "warn")
+            return
+        if not self._logged_in():
+            return
+        if self._ad_blocked():
+            return
+        if not self.state.seekable or self.state.duration_ms <= 0:
+            self._set_status("Seeking is not available right now.", "warn")
+            return
+        target_seconds = min(seconds, self.state.duration_ms / 1000.0)
+        ratio = target_seconds * 1000.0 / self.state.duration_ms
+        self._run_action("Seeking", lambda: self.service.seek_ratio(ratio))
+
+    def _palette_play_liked(self) -> None:
+        wanted = None
+        for item in self.library_items:
+            if item.title.strip().lower() == "liked songs":
+                wanted = item
+                break
+        if wanted is None:
+            for item in self.library_items:
+                if "liked songs" in item.title.strip().lower():
+                    wanted = item
+                    break
+        if wanted is None:
+            self._set_status(
+                "Liked Songs was not found in Your Library (press F5 to refresh).",
+                "warn",
+            )
+            return
+        self._open_library_item(wanted)
+
+    def _set_shuffle_mode(self, target: str) -> None:
+        if not self._logged_in():
+            return
+        if not self.state.shuffle_available:
+            self._set_status("Shuffle is not available right now.", "warn")
+            return
+        if self.state.shuffle_mode == target:
+            self._set_status(f"Shuffle is already {target}.", "info")
+            return
+
+        async def worker() -> None:
+            attempts = 3 if target == "smart" else 2
+            for _ in range(attempts):
+                if self.state.shuffle_mode == target:
+                    break
+                try:
+                    result = await asyncio.to_thread(self.service.toggle_shuffle)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._set_status(
+                        f"Could not set shuffle: {self._friendly_error(exc)}", "error"
+                    )
+                    return
+                if isinstance(result, ActionResult) and not result.ok:
+                    self._set_status(result.message, "warn")
+                    return
+                await self._refresh_state_once()
+            if self.state.shuffle_mode == target:
+                label = "smart" if target == "smart" else target
+                self._set_status(f"Shuffle {label}.", "ok")
+            else:
+                self._set_status(
+                    f"Could not set shuffle to {target} "
+                    f"(Spotify reports {self.state.shuffle_mode or 'unknown'}).",
+                    "warn",
+                )
+
+        self._spawn(worker())
+
+    def _set_repeat_mode(self, target: str) -> None:
+        if not self._logged_in():
+            return
+        if not self.state.repeat_available:
+            self._set_status("Repeat is not available right now.", "warn")
+            return
+        if self.state.repeat_mode == target:
+            self._set_status(f"Repeat is already {target}.", "info")
+            return
+
+        async def worker() -> None:
+            for _ in range(3):
+                if self.state.repeat_mode == target:
+                    break
+                try:
+                    result = await asyncio.to_thread(self.service.cycle_repeat)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._set_status(
+                        f"Could not set repeat: {self._friendly_error(exc)}", "error"
+                    )
+                    return
+                if isinstance(result, ActionResult) and not result.ok:
+                    self._set_status(result.message, "warn")
+                    return
+                await self._refresh_state_once()
+            if self.state.repeat_mode == target:
+                self._set_status(f"Repeat {target}.", "ok")
+            else:
+                self._set_status(
+                    f"Could not set repeat to {target} "
+                    f"(Spotify reports {self.state.repeat_mode or 'unknown'}).",
+                    "warn",
+                )
+
+        self._spawn(worker())
+
+    # -- sleep timer -------------------------------------------------------------
+    @staticmethod
+    def _format_sleep_remaining(seconds: float) -> str:
+        total = max(0, int(round(seconds)))
+        hours, rem = divmod(total, 3600)
+        minutes, secs = divmod(rem, 60)
+        if hours:
+            return f"{hours}:{minutes:02d}:{secs:02d}"
+        return f"{minutes:02d}:{secs:02d}"
+
+    def _render_sleep_badge(self, remaining: float | None = None) -> None:
+        try:
+            badge = self.query_one("#sleep-badge", Static)
+        except Exception:
+            return
+        if not self._sleep_mode:
+            badge.display = False
+            badge.update("")
+            return
+        if self._sleep_mode == "timer":
+            if remaining is None:
+                remaining = max(
+                    0.0, (self._sleep_deadline or time.monotonic()) - time.monotonic()
+                )
+            text = f"⏱ Sleep {self._format_sleep_remaining(remaining)}"
+        elif self._sleep_mode == "queue":
+            text = "⏱ Sleep: end of queue"
+        else:
+            text = "⏱ Sleep: end of track"
+        badge.update(Text(text, style=f"bold {WARN}"))
+        badge.display = True
+
+    def _stop_sleep_task(self) -> None:
+        task = self._sleep_task
+        self._sleep_task = None
+        if (
+            task is not None
+            and task is not asyncio.current_task()
+            and not task.done()
+        ):
+            task.cancel()
+
+    def _cancel_sleep_timer(self, *, announce: bool = True) -> bool:
+        active = self._sleep_mode is not None
+        self._stop_sleep_task()
+        self._sleep_mode = None
+        self._sleep_deadline = None
+        self._sleep_label = ""
+        self._sleep_track_key = ("", "")
+        self._sleep_had_track = False
+        self._render_sleep_badge()
+        if announce:
+            if active:
+                self._set_status("Sleep timer cancelled.", "ok")
+            else:
+                self._set_status("No sleep timer is running.", "info")
+        return active
+
+    def _start_sleep_timer(
+        self, mode: str, *, seconds: float | None = None, label: str = ""
+    ) -> None:
+        self._stop_sleep_task()
+        self._sleep_mode = mode
+        self._sleep_deadline = (
+            time.monotonic() + seconds if seconds is not None else None
+        )
+        self._sleep_label = label or mode
+        self._sleep_track_key = (self.state.title, self.state.artist)
+        self._sleep_had_track = self.state.has_track
+        self._render_sleep_badge(seconds)
+        if mode == "timer" and seconds is not None:
+            self._set_status(
+                f"Sleep timer set for {self._format_sleep_remaining(seconds)}.", "ok"
+            )
+            self._sleep_task = self._spawn(self._sleep_loop(seconds, label))
+        elif mode == "queue":
+            self._set_status(
+                "Sleep timer set: pauses at the end of the queue.", "ok"
+            )
+        else:
+            self._set_status(
+                "Sleep timer set: pauses at the end of the current track.", "ok"
+            )
+
+    def _apply_sleep_spec(self, spec: str) -> None:
+        text = spec.strip().lower()
+        if not text:
+            self._open_sleep_menu()
+            return
+        if text in ("off", "cancel", "none", "clear"):
+            self._cancel_sleep_timer(announce=True)
+            return
+        if text in ("track", "end of track", "track end", "end of song", "song"):
+            self._start_sleep_timer("track", label="end of track")
+            return
+        if text in ("queue", "end of queue", "queue end"):
+            self._start_sleep_timer("queue", label="end of queue")
+            return
+        seconds = parse_duration_seconds(text)
+        if seconds is None:
+            self._set_status(
+                "Usage: sleep <duration|off> (e.g. sleep 30m, sleep 1h, sleep track).",
+                "warn",
+            )
+            return
+        self._start_sleep_timer("timer", seconds=seconds, label="timer")
+
+    def _open_sleep_menu(self) -> None:
+        previous = self.focused
+        options = [
+            ("15m", "15 minutes"),
+            ("30m", "30 minutes"),
+            ("1h", "1 hour"),
+            ("track", "End of current track"),
+            ("queue", "End of queue"),
+            ("off", "Cancel sleep timer"),
+        ]
+        screen = ChoiceScreen(
+            "SLEEP TIMER",
+            "Stop playback automatically",
+            "Choose a delay or end condition",
+            options,
+        )
+
+        def on_choice(choice: str | None) -> None:
+            try:
+                if previous is not None and getattr(previous, "is_mounted", False):
+                    previous.focus()
+            except Exception:
+                pass
+            if choice is not None:
+                self._apply_sleep_spec(choice)
+
+        self.push_screen(screen, callback=on_choice)
+
+    async def _sleep_loop(self, seconds: float, label: str) -> None:
+        try:
+            while self._sleep_mode == "timer":
+                deadline = self._sleep_deadline
+                remaining = (deadline - time.monotonic()) if deadline is not None else 0.0
+                if remaining <= 0:
+                    break
+                self._render_sleep_badge(remaining)
+                await asyncio.sleep(min(0.25, max(0.01, remaining)))
+        except asyncio.CancelledError:
+            return
+        if self._sleep_mode == "timer":
+            self._fire_sleep(label)
+
+    def _maybe_sleep_on_state(self, state: PlayerState, track_changed: bool) -> None:
+        if self._sleep_mode not in ("track", "queue"):
+            return
+        if not state.has_track:
+            if self._sleep_mode == "queue" and self._sleep_had_track:
+                self._fire_sleep("end of queue")
+            return
+        self._sleep_had_track = True
+        key = (state.title, state.artist)
+        if key == self._sleep_track_key:
+            return
+        if self._sleep_mode == "queue":
+            # Compare the track that just ended against the last entry we
+            # know about in Spotify's queue.  If it was the last row (or the
+            # queue is unknown) the queue has finished.
+            last_key: tuple[str, str] | None = None
+            if self.queue_tracks:
+                last = self.queue_tracks[-1]
+                last_key = (last.title, last.artist)
+            if last_key is None or self._sleep_track_key == last_key:
+                self._fire_sleep("end of queue")
+            else:
+                self._sleep_track_key = key
+        else:
+            self._fire_sleep("end of track")
+
+    def _fire_sleep(self, label: str) -> None:
+        if self._sleep_mode is None:
+            return
+        self._sleep_mode = None
+        self._sleep_deadline = None
+        self._sleep_label = ""
+        self._sleep_had_track = False
+        self._stop_sleep_task()
+        self._render_sleep_badge()
+        self._spawn(self._pause_after_sleep(label))
+
+    async def _pause_after_sleep(self, label: str) -> None:
+        self._set_status(f"Sleep timer ({label}) ended — pausing playback...", "info")
+        try:
+            state = await asyncio.to_thread(self.service.get_state)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            state = self.state
+        playing = state.playing if isinstance(state, PlayerState) else self.state.playing
+        if not playing:
+            self._set_status(
+                f"Sleep timer ended ({label}) — playback was already paused.", "info"
+            )
+            return
+        available = (
+            state.play_pause_available
+            if isinstance(state, PlayerState)
+            else self.state.play_pause_available
+        )
+        if not available:
+            self._set_status(
+                "Sleep timer ended, but play/pause is not available right now.",
+                "warn",
+            )
+            return
+        try:
+            result = await asyncio.to_thread(self.service.play_pause)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._set_status(
+                f"Sleep timer could not pause playback: {self._friendly_error(exc)}",
+                "error",
+            )
+            return
+        if isinstance(result, ActionResult) and not result.ok:
+            self._set_status(result.message, "warn")
+            return
+        self._set_status(f"Sleep timer ended — playback paused ({label}).", "ok")
+        await self._refresh_state_once()
+
     def action_escape(self) -> None:
         if isinstance(self.focused, Input):
             if self.focused.id == "filter":
@@ -3231,6 +4031,7 @@ class SpotApp(App[None]):
             self._keepalive_task.cancel()
         if self._cover_task is not None and not self._cover_task.done():
             self._cover_task.cancel()
+        self._stop_sleep_task()
         if self._anim_timer is not None:
             self._anim_timer.stop()
         if self._spotify_queue_opened_by_us:
@@ -3252,6 +4053,7 @@ class SpotApp(App[None]):
             self._keepalive_task.cancel()
         if self._cover_task is not None and not self._cover_task.done():
             self._cover_task.cancel()
+        self._stop_sleep_task()
         if self._anim_timer is not None:
             self._anim_timer.stop()
         for task in list(self._tasks):
@@ -3386,8 +4188,10 @@ def main(argv: list[str] | None = None) -> None:
         version=f"spot {__version__}",
     )
     parser.parse_args(argv)
+    config = load_config()
+    set_default_cover_protocol(config.behavior.cover_protocol)
     set_sixel_enabled(detect_sixel_support())
-    SpotApp().run()
+    SpotApp(config=config).run()
 
 
 if __name__ == "__main__":

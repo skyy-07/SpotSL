@@ -25,16 +25,29 @@ DEFAULT_CELL_HEIGHT = 20
 
 _SIXEL_ENABLED: bool = False
 _CELL_SIZE_CACHE: tuple[float, float] | None = None
+_DEFAULT_COVER_PROTOCOL: str = "outline"
+
+
+def _normalize_protocol(raw: str) -> str:
+    value = (raw or "").strip().lower()
+    if value in ("sixel", "1", "true", "on"):
+        return "sixel"
+    if value in ("halfblock", "halfblocks", "half", "image", "pixel"):
+        return "halfblock"
+    return "outline"
+
+
+def set_default_cover_protocol(value: str) -> None:
+    """Set the config-file default; ``SPOT_COVER_PROTOCOL`` still wins."""
+    global _DEFAULT_COVER_PROTOCOL
+    _DEFAULT_COVER_PROTOCOL = _normalize_protocol(value)
 
 
 def cover_protocol() -> str:
     """Return active cover rendering mode: ``outline`` (default), ``halfblock``, or ``sixel``."""
-    raw = os.environ.get("SPOT_COVER_PROTOCOL", "outline").strip().lower()
-    if raw in ("sixel", "1", "true", "on"):
-        return "sixel"
-    if raw in ("halfblock", "halfblocks", "half", "image", "pixel"):
-        return "halfblock"
-    return "outline"
+    if "SPOT_COVER_PROTOCOL" in os.environ:
+        return _normalize_protocol(os.environ.get("SPOT_COVER_PROTOCOL", ""))
+    return _DEFAULT_COVER_PROTOCOL
 
 
 def is_sixel_enabled() -> bool:

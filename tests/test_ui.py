@@ -11,7 +11,9 @@ import pytest
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
-from spot.app import ChoiceScreen, HelpScreen, SpotApp
+from spot.app import ChoiceScreen, CommandPaletteScreen, HelpScreen, SpotApp
+from spot.config import parse_config_text
+from spot.cover import CoverArt
 from spot.models import ActionResult, LibraryItem, PlayerState, QueueState, Track, ViewState
 
 pytestmark = pytest.mark.asyncio
@@ -2284,3 +2286,381 @@ async def test_context_menu_queue_rows_include_queue_actions(
         await _open_context_action(app, pilot, "queue_remove")
         assert ("remove_queue_row", "Instant Crush", 1) in service.calls
         assert [t.title for t in app.queue_tracks] == ["Veridis Quo"]
+
+# ---------------------------------------------------------------------------
+# Config file, command palette, animations and cover cache integration
+# ---------------------------------------------------------------------------
+
+
+async def _type_palette(pilot: Any, text: str) -> None:
+    for ch in text:
+        await pilot.press(ch)
+    await pilot.pause()
+
+
+async def test_palette_opens_filters_executes_and_restores_focus() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        results = app.query_one("#results", OptionList)
+        results.focus()
+        await pilot.pause()
+
+        await pilot.press(":")
+        await pilot.pause()
+        assert isinstance(app.screen, CommandPaletteScreen)
+        palette_input = app.screen.query_one("#palette-input", Input)
+        assert app.focused is palette_input
+        options = app.screen.query_one("#palette-options", OptionList)
+        assert options.option_count == len(app.screen._matches)
+
+        # Fuzzy filter and arrow-key selection with per-command hints.
+        await _type_palette(pilot, "open")
+        ids = [cmd.id for cmd in app.screen._matches]
+        assert "open_queue" in ids and "open_cover" in ids and "open_lyrics" in ids
+        before = app.screen._current_command()
+        await pilot.press("down")
+        await pilot.pause()
+        after = app.screen._current_command()
+        assert after is not None and before is not None and after.id != before.id
+        hint = widget_text(app.screen.query_one("#palette-hint", Static))
+        assert "Enter run" in hint and "Esc cancel" in hint
+
+        # Replace the query with "volume 40" and execute it.
+        palette_input.value = ""
+        await pilot.pause()
+        await _type_palette(pilot, "volume 40")
+        assert app.screen._matches[0].id == "volume"
+        await pilot.press("enter")
+        await app.await_actions()
+        await pilot.pause()
+        assert not isinstance(app.screen, CommandPaletteScreen)
+        assert app.focused is results
+        assert ("set_volume", 0.4) in service.calls
+        assert app._status_kind == "ok"
+
+        # Esc cancels and returns focus without running anything.
+        calls_before = list(service.calls)
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "quit")
+        assert app.screen._matches[0].id == "quit"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, CommandPaletteScreen)
+        assert app.focused is results
+        assert service.calls == calls_before
+
+        # Unknown query reports a warning via the status line.
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "zzzzzz")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not isinstance(app.screen, CommandPaletteScreen)
+        assert "No matching command" in widget_text(app.query_one("#status", Static))
+        assert app._status_kind == "warn"
+
+
+async def test_palette_executes_search_seek_sleep_repeat_and_quit() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+
+        # search <query>
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "search daft punk")
+        await pilot.press("enter")
+        await app.await_actions()
+        await pilot.pause()
+        assert ("search", "daft punk") in service.calls
+        assert widget_text(app.query_one("#view-title", Static)) == "Search results"
+        assert app.query_one("#search", Input).value == "daft punk"
+
+        # seek 1:30 -> ratio 90 / 345 seconds.
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "seek 1:30")
+        assert app.screen._matches[0].id == "seek"
+        await pilot.press("enter")
+        await app.await_actions()
+        await pilot.pause()
+        seek_calls = [c for c in service.calls if c[0] == "seek_ratio"]
+        assert seek_calls and seek_calls[-1][1] == pytest.approx(90 / 345)
+        assert service.state.position_text == "1:30"
+
+        # repeat one (cycles off -> all -> one)
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "repeat one")
+        await pilot.press("enter")
+        await app.await_actions()
+        await pilot.pause()
+        assert service.state.repeat_mode == "one"
+        assert "Repeat one" in widget_text(app.query_one("#status", Static))
+
+        # sleep 30m shows the remaining badge; sleep off cancels it.
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "sleep 30m")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._sleep_mode == "timer"
+        badge = app.query_one("#sleep-badge", Static)
+        assert badge.display is True
+        assert "Sleep" in widget_text(badge)
+        assert ":" in widget_text(badge)
+        assert "Sleep timer set for 30:00" in widget_text(
+            app.query_one("#status", Static)
+        )
+
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "sleep off")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._sleep_mode is None
+        assert badge.display is False
+        assert "Sleep timer cancelled" in widget_text(app.query_one("#status", Static))
+
+        # play liked songs opens the Liked Songs playlist.
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "play liked songs")
+        assert app.screen._matches[0].id == "play_liked"
+        await pilot.press("enter")
+        await app.await_actions()
+        await pilot.pause()
+        assert ("open_library_item", "Liked Songs") in service.calls
+        assert widget_text(app.query_one("#view-title", Static)) == "Liked Songs"
+
+        # quit dispatches the quit action.
+        quit_called: list[bool] = []
+
+        async def fake_quit() -> None:
+            quit_called.append(True)
+
+        app.action_quit_app = fake_quit  # type: ignore[method-assign]
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "quit")
+        await pilot.press("enter")
+        await app.await_actions()
+        await pilot.pause()
+        assert quit_called == [True]
+
+
+async def test_palette_shuffle_smart_with_cycling_service() -> None:
+    class SmartShuffleService(FakeService):
+        def toggle_shuffle(self) -> ActionResult:
+            self._record("toggle_shuffle")
+            order = {"off": "on", "on": "smart", "smart": "off"}
+            self.state.shuffle_mode = order.get(self.state.shuffle_mode, "off")
+            return ActionResult(True, f"Shuffle {self.state.shuffle_mode}")
+
+    service = SmartShuffleService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        await pilot.press(":")
+        await pilot.pause()
+        await _type_palette(pilot, "shuffle smart")
+        await pilot.press("enter")
+        await app.await_actions()
+        await pilot.pause()
+        assert service.state.shuffle_mode == "smart"
+        assert widget_text(app.query_one("#status", Static)) == "Shuffle smart."
+        assert app._status_kind == "ok"
+
+
+async def test_colon_inside_search_input_does_not_open_palette() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        await pilot.press("slash")
+        await pilot.pause()
+        assert app.focused is app.query_one("#search", Input)
+        await pilot.press(":") 
+        await pilot.pause()
+        assert not isinstance(app.screen, CommandPaletteScreen)
+        assert app.query_one("#search", Input).value == ":"
+        await pilot.press(*"volume")
+        await pilot.pause()
+        assert app.query_one("#search", Input).value == ":volume"
+        assert not isinstance(app.screen, CommandPaletteScreen)
+        # Esc leaves search; then ":" opens the palette and focus returns.
+        await pilot.press("escape")
+        await pilot.pause()
+        results = app.query_one("#results", OptionList)
+        assert app.focused is results
+        await pilot.press(":")
+        await pilot.pause()
+        assert isinstance(app.screen, CommandPaletteScreen)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.focused is results
+
+
+async def test_config_theme_keys_behavior_and_animations_applied() -> None:
+    cfg = parse_config_text(
+        """
+        [theme]
+        background = "#101820"
+        green = "#00aa55"
+        [keys]
+        toggle_queue = "w"
+        command_palette = "x"
+        [behavior]
+        poll_interval = 5.0
+        cover_protocol = "halfblock"
+        queue_visible = true
+        sidebar_visible = false
+        animations = false
+        cover_cache = false
+        """,
+        source="config.toml",
+    )
+    assert cfg.warnings == ()
+    service = FakeService()
+    app = SpotApp(service, config=cfg)
+    assert app.poll_interval == 5.0
+    assert app.animations_enabled is False
+    assert app.config.behavior.queue_visible is True
+    assert "#101820" in app.CSS
+    from spot.sixel import cover_protocol
+
+    assert cover_protocol() == "halfblock"
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        await wait_until(
+            lambda: app.queue_visible and app.query_one("#queue", OptionList).option_count > 0
+        )
+        assert app.query_one("#queue-panel").display is True
+        assert app.query_one("#sidebar").display is False
+        assert app._anim_timer is None
+        cover = app.query_one("#cover", CoverArt)
+        assert cover.animations is False
+        assert cover._timer is None
+        assert "#101820" in app.CSS
+
+        # Remapped key opens/toggles the queue; the default "u" no longer does.
+        results = app.query_one("#results", OptionList)
+        results.focus()
+        await pilot.pause()
+        await pilot.press("u")
+        await pilot.pause()
+        assert app.queue_visible is True
+        await pilot.press("w")
+        await app.await_actions()
+        await pilot.pause()
+        assert app.queue_visible is False
+        # Remapped palette key "x".
+        await pilot.press("x")
+        await pilot.pause()
+        assert isinstance(app.screen, CommandPaletteScreen)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.focused is results
+
+
+async def test_invalid_config_shows_visible_status_warning() -> None:
+    cfg = parse_config_text(
+        """
+        [behavior]
+        cover_protocol = "hologram"
+        unknown_setting = true
+        """,
+        source="myconfig.toml",
+    )
+    assert cfg.warnings
+    service = FakeService()
+    app = SpotApp(service, config=cfg, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        status = widget_text(app.query_one("#status", Static))
+        assert "Config warning" in status
+        assert "cover_protocol" in status
+        assert app._status_kind == "warn"
+        # App still works with defaults.
+        assert widget_text(app.query_one("#np-title", Static)) == "Veridis Quo"
+
+
+async def test_sleep_timer_fires_pause_once_and_avoids_double_toggle() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        assert service.state.playing is True
+        app._apply_sleep_spec("0.12s")
+        await wait_until(lambda: ("play_pause",) in service.calls)
+        await app.await_actions()
+        await pilot.pause()
+        assert service.methods().count("play_pause") == 1
+        assert service.state.playing is False
+        assert app._sleep_mode is None
+        # Wait a bit longer: no second pause/toggle is sent.
+        await asyncio.sleep(0.2)
+        assert service.methods().count("play_pause") == 1
+
+        # Timer firing while playback is already paused does not toggle it.
+        service.state.playing = False
+        app._apply_sleep_spec("0.1s")
+        await wait_until(lambda: app._sleep_mode is None)
+        await app.await_actions()
+        focused_after = service.methods().count("play_pause")
+        await asyncio.sleep(0.1)
+        assert service.methods().count("play_pause") == focused_after == 1
+
+
+async def test_sleep_timer_end_of_track_and_end_of_queue() -> None:
+    service = FakeService()
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        # End of track fires on the next track change.
+        app._apply_sleep_spec("track")
+        assert "end of the current track" in widget_text(app.query_one("#status", Static))
+        service.state.title = "Instant Crush"
+        service.state.artist = "Daft Punk, Julian Casablancas"
+        await app._refresh_state_once()
+        await app.await_actions()
+        await pilot.pause()
+        assert service.methods().count("play_pause") == 1
+        assert service.state.playing is False
+        assert app._sleep_mode is None
+
+        # End of queue: wait until the last known queue row finishes.
+        service.state.playing = True
+        await _open_queue_panel(app, pilot)
+        assert [t.title for t in app.queue_tracks] == ["Veridis Quo", "Instant Crush"]
+        # Start the sleep timer while the first (non-final) queue row plays.
+        service.state.title = "Veridis Quo"
+        service.state.artist = "Daft Punk"
+        await app._refresh_state_once()
+        app._apply_sleep_spec("queue")
+        service.state.title = "Instant Crush"
+        service.state.artist = "Daft Punk, Julian Casablancas"
+        await app._refresh_state_once()
+        # Still on the non-final queue row -> timer stays armed.
+        assert app._sleep_mode == "queue"
+        service.state.title = "Next Track"
+        service.state.artist = "Some Artist"
+        await app._refresh_state_once()
+        await app.await_actions()
+        await pilot.pause()
+        assert service.methods().count("play_pause") == 2
+        assert service.state.playing is False
+        assert app._sleep_mode is None
+
