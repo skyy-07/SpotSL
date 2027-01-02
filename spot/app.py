@@ -22,6 +22,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
+from .clipboard import copy_text
 from .cover import (
     COVER_COLS,
     COVER_ROWS,
@@ -33,6 +34,7 @@ from .cover import (
     mix_hex,
 )
 from .lyrics import LyricsResult, active_line_index, fetch_lyrics
+from .selectors import page_url
 from .sixel import (
     detect_sixel_support,
     encode_sixel,
@@ -68,6 +70,22 @@ EQ_BARS = "▁▂▃▄▅▆▇█"
 EQ_WIDTH = 6
 ANIM_INTERVAL = 1.0 / 12.0
 
+SEARCH_TYPES = [
+    ("all", "All"),
+    ("songs", "Songs"),
+    ("albums", "Albums"),
+    ("artists", "Artists"),
+    ("playlists", "Playlists"),
+    ("episodes", "Episodes"),
+]
+SEARCH_TYPE_KINDS = {
+    "songs": "song",
+    "albums": "album",
+    "artists": "artist",
+    "playlists": "playlist",
+    "episodes": "episode",
+}
+
 
 def _panel_label(text: str) -> Text:
     """Small section label with a Spotify-green accent bar."""
@@ -84,8 +102,18 @@ HELP_ITEMS = [
     ("c", "Open / close the large Now Playing cover view (or click the cover)"),
     ("y", "Open / close synced lyrics for the current track"),
     ("↑ / ↓", "Move through the highlighted list"),
+    ("j / k", "Vim-style down / up in the focused list"),
+    ("g / G", "Jump to first / last row (Home / End also work)"),
+    ("Ctrl+D / Ctrl+U", "Half-page down / up (PgDn / PgUp also work)"),
+    ("f", "Quick-filter the focused list (Esc clears)"),
+    ("1-6 / t", "Search result type tabs: All/Songs/Albums/Artists/Playlists/Episodes"),
+    ("p", "Jump to the now-playing row in the open list"),
+    ("F5", "Refresh Your Library from Spotify"),
     ("← / →", "Seek back / forward 5 seconds"),
     ("l", "Like / unlike the current track"),
+    ("a", "Open context actions for the highlighted row"),
+    ("Ctrl+↑/↓ or Shift+↑/↓", "Reorder the highlighted queue row"),
+    ("d / Del", "Remove the highlighted queue row (queue focused)"),
     ("", "During a Free-tier ad break skip/seek/like are disabled"),
     ("s", "Toggle shuffle (normal / smart)"),
     ("r", "Cycle repeat (off → all → one)"),
@@ -120,6 +148,63 @@ class HelpScreen(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss()
+
+
+class ChoiceScreen(ModalScreen[str | None]):
+    """Small modal list used for context actions and playlist picking."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=False),
+        Binding("q", "cancel", "Cancel", show=False),
+    ]
+
+    def __init__(
+        self,
+        heading: str,
+        item_title: str,
+        item_subtitle: str,
+        options: list[tuple[str, str]],
+        *,
+        hint: str = "Enter select · Esc cancel",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.heading = heading
+        self.item_title = item_title
+        self.item_subtitle = item_subtitle
+        self.options_list = options
+        self.hint = hint
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="choice-panel"):
+            yield Static(_panel_label(self.heading), id="choice-label")
+            yield Static(Text(self.item_title, style=f"bold {TEXT}"), id="choice-title")
+            if self.item_subtitle:
+                yield Static(
+                    Text(self.item_subtitle, style=MUTED), id="choice-subtitle"
+                )
+            yield OptionList(
+                *[
+                    Option(label, id=action_id)
+                    for action_id, label in self.options_list
+                ],
+                id="choice-options",
+            )
+            yield Static(Text(self.hint, style=DIM), id="choice-hint")
+
+    def on_mount(self) -> None:
+        try:
+            self.query_one("#choice-options", OptionList).focus()
+        except Exception:
+            pass
+
+    @on(OptionList.OptionSelected, "#choice-options")
+    def _selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self.dismiss(event.option.id)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 def _load_cover_result(
@@ -691,6 +776,31 @@ class SpotApp(App[None]):
         Binding("y", "lyrics", "Lyrics", show=True),
         Binding("question_mark", "help", "Help", show=True),
         Binding("ctrl+r", "refresh_player", "Refresh", show=False),
+        Binding("f5", "refresh_library", "Refresh library", show=False),
+        Binding("f", "quick_filter", "Filter", show=False),
+        Binding("p", "jump_now_playing", "Now playing", show=False),
+        Binding("a", "context_menu", "Actions", show=False),
+        Binding("d", "queue_remove_row", "Remove from queue", show=False),
+        Binding("delete", "queue_remove_row", "Remove from queue", show=False),
+        Binding("shift+up,ctrl+up", "queue_move_up", "Move queue row up", show=False),
+        Binding("shift+down,ctrl+down", "queue_move_down", "Move queue row down", show=False),
+        Binding("1", "search_type_all", "All", show=False),
+        Binding("2", "search_type_songs", "Songs", show=False),
+        Binding("3", "search_type_albums", "Albums", show=False),
+        Binding("4", "search_type_artists", "Artists", show=False),
+        Binding("5", "search_type_playlists", "Playlists", show=False),
+        Binding("6", "search_type_episodes", "Episodes", show=False),
+        Binding("t", "cycle_search_type", "Type", show=False),
+        Binding("j", "list_down", "Down", show=False),
+        Binding("k", "list_up", "Up", show=False),
+        Binding("g", "list_home", "First", show=False),
+        Binding("G", "list_end", "Last", show=False),
+        Binding("ctrl+d", "list_half_down", "Half page down", show=False),
+        Binding("ctrl+u", "list_half_up", "Half page up", show=False),
+        Binding("pageup", "list_page_up", "Page up", show=False),
+        Binding("pagedown", "list_page_down", "Page down", show=False),
+        Binding("home", "list_home", "First", show=False),
+        Binding("end", "list_end", "Last", show=False),
         Binding("q", "quit_app", "Quit", show=True),
         Binding("escape", "escape", "Back", show=False),
     ]
@@ -716,6 +826,19 @@ class SpotApp(App[None]):
             rows=[],
         )
         self.view_tracks: list[Track] = []
+        self._view_row_indices: list[int] = []
+        self._library_view_indices: list[int] = []
+        self._queue_view_indices: list[int] = []
+        self._queue_visible_tracks: list[Track] = []
+        self.search_type = "all"
+        self._filter_text = ""
+        self._filter_target = ""
+        self._filter_return_focus = "results"
+        self._pre_filter_highlight: int | None = None
+        self._pre_filter_scroll = 0
+        self._context_return_focus = "results"
+        self._results_empty_text = ""
+        self._results_empty_kind = "hint"
         self.queue_tracks: list[Track] = []
         self.queue_visible = False
         self._queue_pinned_narrow = False
@@ -782,7 +905,9 @@ class SpotApp(App[None]):
                             "Search for something, or open a playlist from Your Library.",
                             id="view-subtitle",
                         )
+                        yield Static("", id="view-filter")
                     yield Static("", id="like-badge")
+                yield Input(placeholder="Filter this list...  (Esc clears)", id="filter")
                 yield OptionList(id="results")
                 yield Static("", id="results-empty", classes="hint")
             with Vertical(id="queue-panel", classes="panel"):
@@ -1005,7 +1130,7 @@ class SpotApp(App[None]):
         self._next_library_try = now + 3.0
         self._spawn(self._refresh_library())
 
-    async def _refresh_library(self) -> None:
+    async def _refresh_library(self, announce: bool = False) -> None:
         if self._library_loading:
             return
         self._library_loading = True
@@ -1029,6 +1154,11 @@ class SpotApp(App[None]):
         self._render_library()
         if items:
             self._library_loaded = True
+        if announce:
+            self._set_status(
+                f"Your Library refreshed ({len(items)} item{'s' if len(items) != 1 else ''}).",
+                "ok",
+            )
 
     def _invalidate_library(self) -> None:
         self._library_loaded = False
@@ -1451,11 +1581,11 @@ class SpotApp(App[None]):
         except Exception:
             pass
         try:
-            if self.queue_visible and self.queue_tracks:
+            if self.queue_visible and self._queue_visible_tracks:
                 queue = self.query_one("#queue", OptionList)
                 if queue.display:
                     count = queue.option_count
-                    for idx, track in enumerate(self.queue_tracks[:count]):
+                    for idx, track in enumerate(self._queue_visible_tracks[:count]):
                         queue.replace_option_prompt_at_index(idx, self._track_prompt(track, idx))
                     queue.refresh()
         except Exception:
@@ -1536,10 +1666,19 @@ class SpotApp(App[None]):
         ol = self.query_one("#library", OptionList)
         hint = self.query_one("#library-empty", Static)
         ol.clear_options()
-        if self.library_items:
+        pairs = list(enumerate(self.library_items))
+        if self._filter_target == "library" and self._filter_text:
+            needle = self._filter_text.lower()
+            pairs = [
+                (idx, item)
+                for idx, item in pairs
+                if needle in item.title.lower() or needle in item.meta.lower()
+            ]
+        self._library_view_indices = [idx for idx, _ in pairs]
+        if pairs:
             options = [
-                Option(self._library_prompt(item), id=f"lib{idx}")
-                for idx, item in enumerate(self.library_items)
+                Option(self._library_prompt(item), id=f"lib{orig_idx}")
+                for orig_idx, item in pairs
             ]
             ol.add_options(options)
             ol.display = True
@@ -1551,7 +1690,12 @@ class SpotApp(App[None]):
         else:
             ol.display = False
             hint.display = True
-            hint.update(Text("Your Library is empty.", style=MUTED))
+            message = (
+                "No library items match this filter."
+                if self.library_items and self._filter_text
+                else "Your Library is empty."
+            )
+            hint.update(Text(message, style=MUTED))
 
     @staticmethod
     def _library_prompt(item: LibraryItem) -> Text:
@@ -1584,16 +1728,61 @@ class SpotApp(App[None]):
             text.append(f"  [{track.kind_label}]", style=DIM)
         return text
 
-    def _render_results(self, empty_text: str = "", empty_kind: str = "hint") -> None:
+    def _compute_view_tracks(self) -> None:
+        pairs = list(enumerate(self.view.rows))
+        if self.view.source == "search" and self.search_type != "all":
+            wanted = SEARCH_TYPE_KINDS.get(self.search_type)
+            pairs = [(idx, track) for idx, track in pairs if track.kind == wanted]
+        if self._filter_target == "results" and self._filter_text:
+            needle = self._filter_text.lower()
+            pairs = [
+                (idx, track)
+                for idx, track in pairs
+                if needle in track.title.lower() or needle in track.artist.lower()
+            ]
+        self.view_tracks = [track for _, track in pairs]
+        self._view_row_indices = [idx for idx, _ in pairs]
+
+    def _update_view_filter_label(self) -> None:
+        parts: list[str] = []
+        if self.view.source == "search":
+            label = dict(SEARCH_TYPES).get(self.search_type, "All")
+            parts.append(f"Type: {label} ({len(self.view_tracks)}/{len(self.view.rows)})")
+        if self._filter_target == "results" and self._filter_text:
+            parts.append(f'Filter: "{self._filter_text}"')
+        try:
+            self.query_one("#view-filter", Static).update(
+                Text("  ·  ".join(parts), style=f"bold {GREEN_BRIGHT}")
+            )
+        except Exception:
+            pass
+
+    def _render_results(
+        self, empty_text: str | None = None, empty_kind: str | None = None
+    ) -> None:
+        if empty_text is not None:
+            self._results_empty_text = empty_text
+            self._results_empty_kind = empty_kind or "hint"
+        empty_text = self._results_empty_text
+        empty_kind = self._results_empty_kind
         ol = self.query_one("#results", OptionList)
         hint = self.query_one("#results-empty", Static)
         ol.clear_options()
-        self._empty_base_text = empty_text
+        self._compute_view_tracks()
+        self._update_view_filter_label()
+        filtered = bool(
+            (self._filter_target == "results" and self._filter_text)
+            or (self.view.source == "search" and self.search_type != "all")
+        )
         if self.view_tracks:
             options = [
-                Option(self._track_prompt(track, idx), id=f"trk{idx}")
+                Option(
+                    self._track_prompt(track, self._view_row_indices[idx]),
+                    id=f"trk{idx}",
+                )
                 for idx, track in enumerate(self.view_tracks)
             ]
+            self._empty_base_text = empty_text
             ol.add_options(options)
             ol.display = True
             hint.display = False
@@ -1603,9 +1792,13 @@ class SpotApp(App[None]):
             except Exception:
                 pass
         else:
+            message = empty_text
+            if self.view.rows and filtered:
+                message = "No rows match the current filter."
+            self._empty_base_text = message
             ol.display = False
-            hint.display = bool(empty_text)
-            hint.update(Text(empty_text, style=ERROR if empty_kind == "error" else MUTED))
+            hint.display = bool(message)
+            hint.update(Text(message, style=ERROR if empty_kind == "error" else MUTED))
 
     def _render_queue(self) -> None:
         if not self.queue_visible:
@@ -1613,10 +1806,23 @@ class SpotApp(App[None]):
         ol = self.query_one("#queue", OptionList)
         hint = self.query_one("#queue-empty", Static)
         ol.clear_options()
-        if self.queue_tracks:
+        pairs = list(enumerate(self.queue_tracks))
+        if self._filter_target == "queue" and self._filter_text:
+            needle = self._filter_text.lower()
+            pairs = [
+                (idx, track)
+                for idx, track in pairs
+                if needle in track.title.lower() or needle in track.artist.lower()
+            ]
+        self._queue_visible_tracks = [track for _, track in pairs]
+        self._queue_view_indices = [idx for idx, _ in pairs]
+        if self._queue_visible_tracks:
             options = [
-                Option(self._track_prompt(track, idx), id=f"q{idx}")
-                for idx, track in enumerate(self.queue_tracks)
+                Option(
+                    self._track_prompt(track, self._queue_view_indices[idx]),
+                    id=f"q{idx}",
+                )
+                for idx, track in enumerate(self._queue_visible_tracks)
             ]
             ol.add_options(options)
             ol.display = True
@@ -1628,7 +1834,24 @@ class SpotApp(App[None]):
         else:
             ol.display = False
             hint.display = True
-            hint.update(Text("Queue is empty.", style=MUTED))
+            message = (
+                "No queue rows match this filter."
+                if self.queue_tracks and self._filter_text
+                else "Queue is empty."
+            )
+            hint.update(Text(message, style=MUTED))
+
+    def _reset_filter_state(self) -> None:
+        self._filter_text = ""
+        self._filter_target = ""
+        self._pre_filter_highlight = None
+        self._pre_filter_scroll = 0
+        try:
+            filter_input = self.query_one("#filter", Input)
+            filter_input.value = ""
+            filter_input.display = False
+        except Exception:
+            pass
 
     def _show_view(
         self,
@@ -1638,7 +1861,8 @@ class SpotApp(App[None]):
         loading: bool = False,
     ) -> None:
         self.view = view
-        self.view_tracks = list(view.rows)
+        self.search_type = "all"
+        self._reset_filter_state()
         self.query_one("#view-title", Static).update(
             Text(view.title or "Spotify", style=f"bold {TEXT}")
         )
@@ -1660,7 +1884,8 @@ class SpotApp(App[None]):
 
     def _show_view_error(self, title: str, message: str) -> None:
         self.view = ViewState(title=title, subtitle="", rows=[], source="")
-        self.view_tracks = []
+        self.search_type = "all"
+        self._reset_filter_state()
         self._view_loading = False
         self.query_one("#view-title", Static).update(Text(title, style=f"bold {TEXT}"))
         self.query_one("#view-subtitle", Static).update(Text("", style=MUTED))
@@ -1699,6 +1924,10 @@ class SpotApp(App[None]):
                 view = ViewState(title="Search results", subtitle="", rows=[], source="search")
             self._show_view(view)
             if view.rows:
+                try:
+                    self.query_one("#results", OptionList).focus()
+                except Exception:
+                    pass
                 plural = "s" if len(view.rows) != 1 else ""
                 self._set_status(
                     f"Found {len(view.rows)} result{plural} for “{q}”. "
@@ -1738,6 +1967,10 @@ class SpotApp(App[None]):
                 view = ViewState(title=item.title, subtitle=item.meta, rows=[], source="playlist")
             self._show_view(view)
             if view.rows:
+                try:
+                    self.query_one("#results", OptionList).focus()
+                except Exception:
+                    pass
                 self._set_status(
                     f"Opened {view.title} - {len(view.rows)} tracks. Press Enter to play.",
                     "ok",
@@ -1777,6 +2010,10 @@ class SpotApp(App[None]):
                 view = ViewState(title=track.title, subtitle=track.kind_label, rows=[], source="playlist")
             self._show_view(view)
             if view.rows:
+                try:
+                    self.query_one("#results", OptionList).focus()
+                except Exception:
+                    pass
                 self._set_status(
                     f"Opened {view.title} - {len(view.rows)} tracks. Press Enter to play.",
                     "ok",
@@ -1792,8 +2029,13 @@ class SpotApp(App[None]):
         if not (0 <= index < len(self.view_tracks)):
             return
         track = self.view_tracks[index]
+        base_index = (
+            self._view_row_indices[index]
+            if index < len(self._view_row_indices)
+            else index
+        )
         if track.playable:
-            self._play_track(track, index)
+            self._play_track(track, base_index)
         elif track.href:
             self._open_href(track)
         else:
@@ -1959,8 +2201,13 @@ class SpotApp(App[None]):
         if list_id == "results":
             self._open_selected_result(idx)
         elif list_id == "library":
-            if 0 <= idx < len(self.library_items):
-                self._open_library_item(self.library_items[idx])
+            base_idx = (
+                self._library_view_indices[idx]
+                if idx < len(self._library_view_indices)
+                else idx
+            )
+            if 0 <= base_idx < len(self.library_items):
+                self._open_library_item(self.library_items[base_idx])
 
     @on(Input.Submitted, "#search")
     def _on_search_submitted(self, event: Input.Submitted) -> None:
@@ -1973,14 +2220,805 @@ class SpotApp(App[None]):
         # Nothing to do; kept so the search box stays the single source of truth.
         return
 
+    @on(Input.Changed, "#filter")
+    def _on_filter_changed(self, event: Input.Changed) -> None:
+        if not self._filter_target:
+            return
+        self._filter_text = event.value.strip()
+        if self._filter_target == "library":
+            self._render_library()
+            shown, total = len(self._library_view_indices), len(self.library_items)
+        elif self._filter_target == "queue":
+            self._render_queue()
+            shown, total = len(self._queue_visible_tracks), len(self.queue_tracks)
+        else:
+            self._render_results()
+            shown, total = len(self.view_tracks), len(self.view.rows)
+        if self._filter_text:
+            self._set_status(
+                f'Filter "{self._filter_text}" — {shown} of {total} rows shown.', "info"
+            )
+        else:
+            self._set_status("Filter cleared.", "info")
+
+    @on(Input.Submitted, "#filter")
+    def _on_filter_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        target = self._filter_target or "results"
+        self._focus_list(target)
+        if self._filter_text:
+            self._set_status(
+                f'Filter "{self._filter_text}" active — press Esc to clear.', "info"
+            )
+
     # -- key actions ------------------------------------------------------------
     def action_focus_search(self) -> None:
         search = self.query_one("#search", Input)
         search.focus()
 
+    def _focus_list(self, target: str) -> None:
+        try:
+            self.query_one(f"#{target}", OptionList).focus()
+        except Exception:
+            pass
+
+    def _clear_active_filter(self, *, focus_list: bool = False) -> None:
+        target = self._filter_target or "results"
+        saved_highlight = self._pre_filter_highlight
+        saved_scroll = self._pre_filter_scroll
+        self._pre_filter_highlight = None
+        self._pre_filter_scroll = 0
+        self._filter_text = ""
+        self._filter_target = ""
+        try:
+            filter_input = self.query_one("#filter", Input)
+            filter_input.value = ""
+            filter_input.display = False
+        except Exception:
+            pass
+        if target == "library":
+            self._render_library()
+        elif target == "queue":
+            self._render_queue()
+        else:
+            self._render_results()
+        if focus_list:
+            self._focus_list(target)
+        try:
+            ol = self.query_one(f"#{target}", OptionList)
+            if saved_highlight is not None and ol.display and ol.option_count:
+                ol.highlighted = max(0, min(ol.option_count - 1, saved_highlight))
+                if saved_scroll:
+                    try:
+                        ol.scroll_to(y=saved_scroll, animate=False)
+                    except Exception:
+                        ol.scroll_to_highlight()
+                else:
+                    ol.scroll_to_highlight()
+        except Exception:
+            pass
+
+    def action_quick_filter(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        if len(self.screen_stack) > 1:
+            return
+        focused = self.focused
+        target = "results"
+        if isinstance(focused, OptionList) and focused.id in ("results", "library", "queue"):
+            target = focused.id
+        if self._filter_target or self._filter_text:
+            self._clear_active_filter()
+        self._pre_filter_highlight = None
+        self._pre_filter_scroll = 0
+        try:
+            target_ol = self.query_one(f"#{target}", OptionList)
+            if target_ol.display and target_ol.option_count:
+                self._pre_filter_highlight = target_ol.highlighted
+                try:
+                    self._pre_filter_scroll = int(target_ol.scroll_y or 0)
+                except Exception:
+                    self._pre_filter_scroll = 0
+        except Exception:
+            pass
+        self._filter_target = target
+        self._filter_return_focus = target
+        try:
+            filter_input = self.query_one("#filter", Input)
+            filter_input.placeholder = f"Filter {target}...  (Esc clears)"
+            filter_input.value = ""
+            filter_input.display = True
+            filter_input.focus()
+        except Exception:
+            return
+        self._set_status(
+            "Type to filter this list (Esc clears, Enter keeps it).", "info"
+        )
+
+    def _set_search_type(self, kind: str) -> None:
+        if isinstance(self.focused, Input):
+            return
+        if self.view.source != "search":
+            self._set_status("Search first to filter results by type.", "warn")
+            return
+        labels = dict(SEARCH_TYPES)
+        if kind not in labels:
+            return
+        self.search_type = kind
+        self._render_results()
+        self._set_status(
+            f"Search type: {labels[kind]} — showing {len(self.view_tracks)} of {len(self.view.rows)} results.",
+            "info",
+        )
+
+    def action_search_type_all(self) -> None:
+        self._set_search_type("all")
+
+    def action_search_type_songs(self) -> None:
+        self._set_search_type("songs")
+
+    def action_search_type_albums(self) -> None:
+        self._set_search_type("albums")
+
+    def action_search_type_artists(self) -> None:
+        self._set_search_type("artists")
+
+    def action_search_type_playlists(self) -> None:
+        self._set_search_type("playlists")
+
+    def action_search_type_episodes(self) -> None:
+        self._set_search_type("episodes")
+
+    def action_cycle_search_type(self) -> None:
+        keys = [key for key, _ in SEARCH_TYPES]
+        if self.search_type not in keys:
+            idx = 0
+        else:
+            idx = (keys.index(self.search_type) + 1) % len(keys)
+        self._set_search_type(keys[idx])
+
+    def action_refresh_library(self) -> None:
+        self._set_status("Refreshing Your Library...", "info")
+        self._spawn(self._refresh_library(announce=True))
+
+    # -- row context actions -----------------------------------------------------
+    def _current_row_context(
+        self,
+    ) -> tuple[str, Track | LibraryItem | None, int | None]:
+        focused = self.focused
+        target = "results"
+        if isinstance(focused, OptionList) and focused.id in (
+            "results",
+            "library",
+            "queue",
+        ):
+            target = focused.id
+        if target == "library":
+            try:
+                ol = self.query_one("#library", OptionList)
+            except Exception:
+                return target, None, None
+            idx = ol.highlighted
+            if idx is None or not (0 <= idx < len(self._library_view_indices)):
+                return target, None, None
+            base = self._library_view_indices[idx]
+            if not (0 <= base < len(self.library_items)):
+                return target, None, None
+            return target, self.library_items[base], base
+        if target == "queue":
+            if not self.queue_visible:
+                return target, None, None
+            try:
+                ol = self.query_one("#queue", OptionList)
+            except Exception:
+                return target, None, None
+            idx = ol.highlighted
+            if idx is None or not (0 <= idx < len(self._queue_visible_tracks)):
+                return target, None, None
+            base = (
+                self._queue_view_indices[idx]
+                if idx < len(self._queue_view_indices)
+                else idx
+            )
+            return target, self._queue_visible_tracks[idx], base
+        try:
+            ol = self.query_one("#results", OptionList)
+        except Exception:
+            return target, None, None
+        idx = ol.highlighted
+        if idx is None or not (0 <= idx < len(self.view_tracks)):
+            return target, None, None
+        base = (
+            self._view_row_indices[idx]
+            if idx < len(self._view_row_indices)
+            else idx
+        )
+        return target, self.view_tracks[idx], base
+
+    def _track_context_actions(
+        self, track: Track, source: str
+    ) -> list[tuple[str, str]]:
+        actions: list[tuple[str, str]] = []
+        if track.kind in ("song", "episode"):
+            actions.append(("play_next", "Play next"))
+            actions.append(("queue_add", "Add to queue"))
+            if track.kind == "song":
+                actions.append(("playlist_add", "Add to playlist…"))
+                actions.append(("go_album", "Go to album"))
+                actions.append(("go_artist", "Go to artist"))
+            actions.append(("copy_link", "Copy Spotify link"))
+            if source == "queue":
+                actions.append(("queue_move_up", "Move up in queue"))
+                actions.append(("queue_move_down", "Move down in queue"))
+                actions.append(("queue_remove", "Remove from queue"))
+            if track.kind == "song":
+                actions.append(("like_row", "Add to / remove from Liked Songs"))
+        else:
+            actions.append(("open", "Open"))
+            actions.append(("copy_link", "Copy Spotify link"))
+        return actions
+
+    def action_context_menu(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        if len(self.screen_stack) > 1:
+            return
+        if not self._logged_in():
+            return
+        target, item, index = self._current_row_context()
+        if item is None:
+            self._set_status(
+                "Highlight a row first, then press a for context actions.", "warn"
+            )
+            return
+        self._context_return_focus = target
+        if isinstance(item, LibraryItem):
+            screen = ChoiceScreen(
+                "LIBRARY ACTIONS",
+                item.title,
+                item.meta,
+                [("open", "Open"), ("refresh_library", "Refresh Your Library")],
+            )
+            self.push_screen(
+                screen,
+                callback=lambda action: self._on_library_action(action, item),
+            )
+            return
+        actions = self._track_context_actions(item, target)
+        if not actions:
+            self._set_status(
+                f"No actions are available for {item.title}.", "warn"
+            )
+            return
+        screen = ChoiceScreen(
+            "TRACK ACTIONS",
+            item.title,
+            item.artist or item.kind_label,
+            actions,
+        )
+        self.push_screen(
+            screen,
+            callback=lambda action: self._on_track_action(
+                action, item, index, target
+            ),
+        )
+
+    def _on_library_action(
+        self, action: str | None, item: LibraryItem
+    ) -> None:
+        self._focus_list(self._context_return_focus)
+        if action is None:
+            return
+        if action == "open":
+            self._open_library_item(item)
+        elif action == "refresh_library":
+            self.action_refresh_library()
+
+    def _on_track_action(
+        self,
+        action: str | None,
+        track: Track,
+        index: int | None,
+        source: str,
+    ) -> None:
+        self._focus_list(self._context_return_focus)
+        if action is None:
+            return
+        if action == "copy_link":
+            self._copy_track_link(track)
+            return
+        if action == "open":
+            if track.href:
+                self._open_href(track)
+            else:
+                self._set_status(
+                    "This row has no Spotify link to open.", "warn"
+                )
+            return
+        if action == "playlist_add":
+            self._open_playlist_picker(track, index, source)
+            return
+        if action == "go_album":
+            self._open_related(track, "album", index, source)
+            return
+        if action == "go_artist":
+            self._open_related(track, "artist", index, source)
+            return
+        if action == "play_next":
+            self._run_action(
+                "Play next",
+                lambda: self.service.play_next(track, index, source),
+            )
+            return
+        if action == "queue_add":
+            self._run_action(
+                "Add to queue",
+                lambda: self.service.add_to_queue(track, index, source),
+            )
+            return
+        if action == "like_row":
+            if self._ad_blocked():
+                return
+            self._run_action(
+                "Like",
+                lambda: self.service.toggle_row_like(track, index, source),
+                after_ok=self._invalidate_library,
+            )
+            return
+        if action == "queue_remove":
+            if self._logged_in():
+                self._queue_remove_track(track, index)
+            return
+        if action in ("queue_move_up", "queue_move_down"):
+            if self._logged_in():
+                delta = -1 if action == "queue_move_up" else 1
+                base = index if index is not None else 0
+                self._queue_move_track(track, base, delta)
+            return
+
+    def _playlist_choices(self) -> list[str]:
+        names: list[str] = []
+        for item in self.library_items:
+            is_playlist = (
+                item.kind.lower() == "playlist"
+                or item.meta.lower().startswith("playlist")
+            )
+            if is_playlist and item.title and item.title not in names:
+                names.append(item.title)
+        return names
+
+    def _open_playlist_picker(
+        self, track: Track, index: int | None, source: str
+    ) -> None:
+        names = self._playlist_choices()
+        if not names:
+            self._set_status(
+                "No playlists found in Your Library to add this track to.",
+                "warn",
+            )
+            return
+        self._context_return_focus = source
+        options = [(f"pl{i}", name) for i, name in enumerate(names)]
+        screen = ChoiceScreen(
+            "ADD TO PLAYLIST",
+            track.title,
+            track.artist or "Choose a playlist from Your Library",
+            options,
+        )
+
+        def on_choice(choice: str | None) -> None:
+            self._focus_list(source)
+            if choice is None:
+                return
+            try:
+                chosen = names[int(choice[2:])]
+            except (ValueError, IndexError):
+                return
+            self._run_action(
+                f"Add to {chosen}",
+                lambda: self.service.add_to_playlist(
+                    track, chosen, index, source
+                ),
+            )
+
+        self.push_screen(screen, callback=on_choice)
+
+    def _copy_track_link(self, track: Track) -> None:
+        href = track.href
+        if not href and self._is_now_playing(track):
+            href = self.state.track_href
+        if not href:
+            self._set_status(
+                "This row has no Spotify link available.", "warn"
+            )
+            return
+        url = page_url(href)
+        self._set_status("Copying Spotify link...", "info")
+
+        async def worker() -> None:
+            try:
+                ok, message = await asyncio.to_thread(copy_text, url)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._set_status(
+                    f"Could not copy link: {self._friendly_error(exc)}",
+                    "warn",
+                )
+                return
+            self._set_status(message, "ok" if ok else "warn")
+
+        self._spawn(worker())
+
+    def _open_related(
+        self,
+        track: Track,
+        target: str,
+        index: int | None,
+        source: str,
+    ) -> None:
+        self._view_seq += 1
+        token = self._view_seq
+        label = target.title()
+        title = f"{track.title} — {label}" if track.title else label
+        self._show_view(
+            ViewState(
+                title=title,
+                subtitle=f"Opening {label.lower()}...",
+                rows=[],
+                source="playlist",
+            ),
+            empty_text=f"Loading {label.lower()}...",
+            loading=True,
+        )
+        self._set_status(
+            f"Opening {label.lower()} for {track.title}...", "info"
+        )
+        self.query_one("#results", OptionList).focus()
+
+        async def worker() -> None:
+            try:
+                view = await asyncio.to_thread(
+                    self.service.open_related,
+                    track,
+                    target,
+                    index,
+                    source,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if token == self._view_seq:
+                    reason = self._friendly_error(exc)
+                    self._show_view_error(label, reason)
+                    self._set_status(
+                        f"Could not open {label.lower()}: {reason}", "error"
+                    )
+                return
+            if token != self._view_seq:
+                return
+            if not isinstance(view, ViewState):
+                view = ViewState(
+                    title=title, subtitle=label, rows=[], source="playlist"
+                )
+            self._show_view(view)
+            if view.rows:
+                try:
+                    self.query_one("#results", OptionList).focus()
+                except Exception:
+                    pass
+                self._set_status(
+                    f"Opened {view.title} - {len(view.rows)} tracks. Press Enter to play.",
+                    "ok",
+                )
+            else:
+                self._set_status(
+                    f"Opened {view.title} - nothing to play here.", "warn"
+                )
+
+        self._spawn(worker())
+
+    # -- queue row actions -------------------------------------------------------
+    def _queue_selected(self) -> tuple[Track, int, int] | None:
+        if not self.queue_visible or isinstance(self.focused, Input):
+            return None
+        if not isinstance(self.focused, OptionList) or self.focused.id != "queue":
+            return None
+        idx = self.focused.highlighted
+        if idx is None or not (0 <= idx < len(self._queue_visible_tracks)):
+            return None
+        base = (
+            self._queue_view_indices[idx]
+            if idx < len(self._queue_view_indices)
+            else idx
+        )
+        return self._queue_visible_tracks[idx], base, idx
+
+    def _focus_queue_row(self, vis_index: int | None) -> None:
+        if not self.queue_visible:
+            return
+        try:
+            ol = self.query_one("#queue", OptionList)
+            if not ol.display or ol.option_count <= 0:
+                return
+            idx = 0 if vis_index is None else vis_index
+            ol.highlighted = max(0, min(ol.option_count - 1, idx))
+            ol.scroll_to_highlight()
+            ol.focus()
+        except Exception:
+            pass
+
+    def action_queue_remove_row(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        if len(self.screen_stack) > 1:
+            return
+        selected = self._queue_selected()
+        if selected is None:
+            if self.queue_visible:
+                self._set_status(
+                    "Focus the queue panel (Tab) and highlight a row to remove it.",
+                    "warn",
+                )
+            return
+        if not self._logged_in():
+            return
+        track, base, vis = selected
+        self._queue_remove_track(track, base, vis)
+
+    def action_queue_move_up(self) -> None:
+        self._queue_move_action(-1)
+
+    def action_queue_move_down(self) -> None:
+        self._queue_move_action(1)
+
+    def _queue_move_action(self, delta: int) -> None:
+        if isinstance(self.focused, Input):
+            return
+        if len(self.screen_stack) > 1:
+            return
+        selected = self._queue_selected()
+        if selected is None:
+            if self.queue_visible:
+                self._set_status(
+                    "Focus the queue panel (Tab) and highlight a row to reorder it.",
+                    "warn",
+                )
+            return
+        if not self._logged_in():
+            return
+        track, base, vis = selected
+        self._queue_move_track(track, base, delta, vis)
+
+    def _queue_remove_track(
+        self, track: Track, base_index: int, vis_index: int | None = None
+    ) -> None:
+        if vis_index is None:
+            try:
+                vis_index = self._queue_view_indices.index(base_index)
+            except ValueError:
+                vis_index = 0
+        self._set_status(
+            f"Removing {track.title} from the queue...", "info"
+        )
+
+        async def worker() -> None:
+            try:
+                result = await asyncio.to_thread(
+                    self.service.remove_queue_row, track, base_index
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._set_status(
+                    f"Could not remove {track.title}: {self._friendly_error(exc)}",
+                    "error",
+                )
+                return
+            if isinstance(result, ActionResult):
+                self._set_status(result.message, "ok" if result.ok else "warn")
+                if result.ok:
+                    await self._refresh_queue_once()
+                    self._focus_queue_row(vis_index)
+            else:
+                self._set_status(
+                    f"Could not remove {track.title} from the queue.", "warn"
+                )
+
+        self._spawn(worker())
+
+    def _queue_move_track(
+        self,
+        track: Track,
+        base_index: int,
+        delta: int,
+        vis_index: int | None = None,
+    ) -> None:
+        if not delta:
+            return
+        if vis_index is None:
+            try:
+                vis_index = self._queue_view_indices.index(base_index)
+            except ValueError:
+                vis_index = base_index
+        if self._filter_target == "queue" and self._filter_text:
+            target_vis = vis_index + delta
+            if not (0 <= target_vis < len(self._queue_view_indices)):
+                self._set_status(
+                    "That queue row cannot be moved further.", "warn"
+                )
+                return
+            target_base = self._queue_view_indices[target_vis]
+            delta_base = target_base - base_index
+            new_vis = target_vis
+        else:
+            target_base = base_index + delta
+            if not (0 <= target_base < len(self.queue_tracks)):
+                self._set_status(
+                    "That queue row cannot be moved further.", "warn"
+                )
+                return
+            delta_base = delta
+            new_vis = vis_index + delta
+        if not delta_base:
+            return
+        direction = "up" if delta < 0 else "down"
+        self._set_status(
+            f"Moving {track.title} {direction} in the queue...", "info"
+        )
+
+        async def worker() -> None:
+            try:
+                result = await asyncio.to_thread(
+                    self.service.move_queue_row,
+                    track,
+                    base_index,
+                    delta_base,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._set_status(
+                    f"Could not move {track.title}: {self._friendly_error(exc)}",
+                    "error",
+                )
+                return
+            if isinstance(result, ActionResult):
+                self._set_status(result.message, "ok" if result.ok else "warn")
+                if result.ok:
+                    await self._refresh_queue_once()
+                    new_base = base_index + delta_base
+                    try:
+                        highlight = self._queue_view_indices.index(new_base)
+                    except ValueError:
+                        highlight = new_vis
+                    self._focus_queue_row(highlight)
+            else:
+                self._set_status(
+                    f"Could not move {track.title} in the queue.", "warn"
+                )
+
+        self._spawn(worker())
+
+    # -- list navigation ---------------------------------------------------------
+    def _nav_list(self) -> OptionList | None:
+        if isinstance(self.focused, Input):
+            return None
+        if isinstance(self.focused, OptionList):
+            return self.focused
+        return None
+
+    def _move_nav(self, mode: str) -> None:
+        ol = self._nav_list()
+        if ol is None or ol.option_count <= 0:
+            return
+        count = ol.option_count
+        current = ol.highlighted if ol.highlighted is not None else 0
+        if mode == "up":
+            ol.action_cursor_up()
+            return
+        if mode == "down":
+            ol.action_cursor_down()
+            return
+        if mode == "home":
+            ol.highlighted = 0
+            try:
+                ol.scroll_home(animate=False)
+            except Exception:
+                pass
+            return
+        if mode == "end":
+            ol.highlighted = count - 1
+            try:
+                ol.scroll_end(animate=False)
+            except Exception:
+                pass
+            return
+        visible_rows = max(1, (ol.size.height or 10) - 1)
+        if mode in ("half_down", "half_up"):
+            step = max(1, visible_rows // 2)
+        else:
+            step = max(1, visible_rows - 1)
+        delta = step if mode.endswith("down") else -step
+        target = max(0, min(count - 1, current + delta))
+        ol.highlighted = target
+        try:
+            ol.scroll_to_highlight()
+        except Exception:
+            pass
+
+    def action_list_down(self) -> None:
+        self._move_nav("down")
+
+    def action_list_up(self) -> None:
+        self._move_nav("up")
+
+    def action_list_home(self) -> None:
+        self._move_nav("home")
+
+    def action_list_end(self) -> None:
+        self._move_nav("end")
+
+    def action_list_half_down(self) -> None:
+        self._move_nav("half_down")
+
+    def action_list_half_up(self) -> None:
+        self._move_nav("half_up")
+
+    def action_list_page_down(self) -> None:
+        self._move_nav("page_down")
+
+    def action_list_page_up(self) -> None:
+        self._move_nav("page_up")
+
+    def action_jump_now_playing(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        if not self.state.has_track:
+            self._set_status("Nothing is playing right now.", "warn")
+            return
+        focused = self.focused
+        target = focused.id if isinstance(focused, OptionList) and focused.id else "results"
+        if target == "library":
+            self._set_status(
+                "Your Library lists collections, not tracks — press p from results or the queue.",
+                "warn",
+            )
+            return
+        try:
+            if target == "queue" and self.queue_visible:
+                ol = self.query_one("#queue", OptionList)
+                tracks = self._queue_visible_tracks
+            else:
+                ol = self.query_one("#results", OptionList)
+                tracks = self.view_tracks
+        except Exception:
+            return
+        for idx, track in enumerate(tracks):
+            if self._is_now_playing(track):
+                try:
+                    ol.highlighted = idx
+                    ol.scroll_to_highlight()
+                except Exception:
+                    pass
+                self._set_status(f"Jumped to now playing: {track.title}.", "ok")
+                return
+        self._set_status(
+            f"Now playing “{self.state.title}” is not in this list.", "warn"
+        )
+
     def action_escape(self) -> None:
         if isinstance(self.focused, Input):
-            self.query_one("#results", OptionList).focus()
+            if self.focused.id == "filter":
+                self._clear_active_filter(focus_list=True)
+                self._set_status("Filter cleared.", "info")
+            elif self.focused.id == "search":
+                self.query_one("#results", OptionList).focus()
+            else:
+                self.query_one("#results", OptionList).focus()
+        elif self._filter_text:
+            self._clear_active_filter()
+            self._set_status("Filter cleared.", "info")
         elif self.queue_visible:
             self._toggle_queue_visible(False)
         else:

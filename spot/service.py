@@ -630,6 +630,390 @@ class SpotifyService:
                     except Exception:
                         pass
 
+    # -- row context actions ---------------------------------------------------
+    def _close_menu(self) -> None:
+        try:
+            self._eval(S.CLOSE_MENU_JS)
+        except Exception:
+            pass
+
+    def _open_context_menu(
+        self, track: Track, index: int | None, source: str
+    ) -> dict[str, Any]:
+        try:
+            if source == "queue":
+                raw = self._eval(S.queue_menu_js(track.title, track.artist, index))
+            else:
+                raw = self._eval(S.row_menu_js(track.title, track.href, index))
+        except BridgeError as exc:
+            return {"ok": False, "reason": str(exc)}
+        if not isinstance(raw, dict):
+            return {"ok": False, "reason": "Could not open the track menu"}
+        return raw
+
+    def _pick_menu_item(
+        self,
+        pattern: str,
+        *,
+        timeout: float = 3.5,
+        missing: str = "Spotify did not offer that action",
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        last_reason = missing
+        while True:
+            try:
+                raw = self._eval(S.menu_click_js(pattern))
+            except BridgeError as exc:
+                raw = None
+                last_reason = str(exc)
+            if isinstance(raw, dict):
+                if raw.get("ok"):
+                    return raw
+                if raw.get("pending") is False:
+                    return {"ok": False, "reason": str(raw.get("reason") or missing)}
+                if raw.get("reason"):
+                    last_reason = str(raw.get("reason"))
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        if last_reason.startswith("Waiting"):
+            last_reason = missing
+        return {"ok": False, "reason": last_reason}
+
+    def _simple_menu_action(
+        self,
+        track: Track,
+        index: int | None,
+        source: str,
+        pattern: str,
+        success: str,
+        missing: str,
+    ) -> ActionResult:
+        with self._control_lock:
+            opened = self._open_context_menu(track, index, source)
+            if not opened.get("ok"):
+                return ActionResult(
+                    False,
+                    str(
+                        opened.get("reason")
+                        or f"Could not open the menu for {track.title}"
+                    ),
+                )
+            try:
+                picked = self._pick_menu_item(pattern, missing=missing)
+                if not picked.get("ok"):
+                    return ActionResult(False, str(picked.get("reason") or missing))
+                return ActionResult(True, success.format(title=track.title))
+            finally:
+                self._close_menu()
+
+    def play_next(
+        self, track: Track, index: int | None = None, source: str = "results"
+    ) -> ActionResult:
+        return self._simple_menu_action(
+            track,
+            index,
+            source,
+            r"^Play next$",
+            "Playing next: {title}",
+            "Spotify did not offer Play next for that row",
+        )
+
+    def add_to_queue(
+        self, track: Track, index: int | None = None, source: str = "results"
+    ) -> ActionResult:
+        return self._simple_menu_action(
+            track,
+            index,
+            source,
+            r"^Add to queue$",
+            "Added to queue: {title}",
+            "Spotify did not offer Add to queue for that row",
+        )
+
+    def toggle_row_like(
+        self, track: Track, index: int | None = None, source: str = "results"
+    ) -> ActionResult:
+        with self._control_lock:
+            opened = self._open_context_menu(track, index, source)
+            if not opened.get("ok"):
+                return ActionResult(
+                    False,
+                    str(
+                        opened.get("reason")
+                        or f"Could not open the menu for {track.title}"
+                    ),
+                )
+            try:
+                picked = self._pick_menu_item(
+                    r"^(Add to|Remove from) Liked Songs$",
+                    missing="Spotify did not offer a Liked Songs action for that row",
+                )
+                if not picked.get("ok"):
+                    return ActionResult(
+                        False,
+                        str(
+                            picked.get("reason")
+                            or "Spotify did not offer a Liked Songs action for that row"
+                        ),
+                    )
+                label = str(picked.get("label") or "")
+                if label.lower().startswith("remove"):
+                    return ActionResult(
+                        True, f"Removed {track.title} from Liked Songs"
+                    )
+                return ActionResult(True, f"Added {track.title} to Liked Songs")
+            finally:
+                self._close_menu()
+
+    def add_to_playlist(
+        self,
+        track: Track,
+        playlist_title: str,
+        index: int | None = None,
+        source: str = "results",
+    ) -> ActionResult:
+        name = playlist_title.strip()
+        if not name:
+            return ActionResult(False, "Choose a playlist first")
+        with self._control_lock:
+            opened = self._open_context_menu(track, index, source)
+            if not opened.get("ok"):
+                return ActionResult(
+                    False,
+                    str(
+                        opened.get("reason")
+                        or f"Could not open the menu for {track.title}"
+                    ),
+                )
+            try:
+                # Hovering "Add to playlist" normally opens a submenu.  If the
+                # hover does not reveal it, click the item once as a fallback.
+                try:
+                    self._eval(S.menu_hover_js(r"^Add to playlist$"))
+                except BridgeError:
+                    pass
+                pattern = "^" + re.escape(name) + "$"
+                picked = self._pick_menu_item(pattern, timeout=1.2, missing="")
+                if not picked.get("ok"):
+                    try:
+                        self._eval(S.menu_click_js(r"^Add to playlist\b"))
+                    except BridgeError:
+                        pass
+                    picked = self._pick_menu_item(
+                        pattern,
+                        timeout=2.8,
+                        missing=f"Spotify did not offer playlist “{name}” for that row",
+                    )
+                if not picked.get("ok"):
+                    return ActionResult(
+                        False,
+                        str(
+                            picked.get("reason")
+                            or f"Spotify did not offer playlist “{name}” for that row"
+                        ),
+                    )
+                return ActionResult(True, f"Added {track.title} to {name}")
+            finally:
+                self._close_menu()
+
+    def open_related(
+        self,
+        track: Track,
+        target: str,
+        index: int | None = None,
+        source: str = "results",
+    ) -> ViewState:
+        """Use a row's context menu to open its album or artist page."""
+        label = target.strip().lower()
+        if label not in ("album", "artist"):
+            raise SpotifyError("Unknown related page")
+        pattern = r"^Go to album$" if label == "album" else r"^Go to artist$"
+        with self._control_lock:
+            try:
+                before = str((self._eval(S.LOCATION_JS) or {}).get("path") or "")
+            except BridgeError:
+                before = ""
+            opened = self._open_context_menu(track, index, source)
+            if not opened.get("ok"):
+                raise SpotifyError(
+                    str(
+                        opened.get("reason")
+                        or f"Could not open the menu for {track.title}"
+                    )
+                )
+            try:
+                picked = self._pick_menu_item(
+                    pattern,
+                    missing=f"Spotify did not offer Go to {label} for that row",
+                )
+                if not picked.get("ok"):
+                    raise SpotifyError(
+                        str(
+                            picked.get("reason")
+                            or f"Spotify did not offer Go to {label} for that row"
+                        )
+                    )
+            finally:
+                self._close_menu()
+            changed = self._wait_for(
+                lambda: str((self._eval(S.LOCATION_JS) or {}).get("path") or "")
+                != before,
+                5.0,
+                0.2,
+            )
+            if not changed:
+                raise SpotifyError(f"Spotify did not open the {label} page")
+            self._wait_main_ready()
+            rows = self._collect_playlist_rows()
+            href = ""
+            heading = ""
+            try:
+                loc = self._eval(S.LOCATION_JS) or {}
+                href = str(loc.get("href") or "")
+                heading = str(self._eval(S.PAGE_HEADING_JS) or "").strip()
+            except BridgeError:
+                pass
+            title = heading or f"{track.title} — {label.title()}"
+            subtitle = (
+                f"{label.title()} · {len(rows)} tracks" if rows else label.title()
+            )
+            return ViewState(
+                title=title,
+                subtitle=subtitle,
+                rows=rows,
+                source="playlist",
+                href=href,
+            )
+
+    # -- queue row actions -----------------------------------------------------
+    def _ensure_queue_open(self) -> tuple[bool, bool]:
+        state = self.get_state()
+        if state.queue_open:
+            return True, False
+        if not self.set_queue_open(True):
+            return False, False
+        return True, True
+
+    def _queue_snapshot(self) -> list[tuple[str, str]]:
+        return [(row.title, row.artist) for row in self.get_queue().rows]
+
+    def remove_queue_row(
+        self, track: Track, index: int | None = None
+    ) -> ActionResult:
+        with self._control_lock:
+            state = self.get_state()
+            if not state.logged_in:
+                return ActionResult(False, "Not logged in")
+            ok, opened_by_us = self._ensure_queue_open()
+            if not ok:
+                return ActionResult(False, "Could not open Spotify's queue panel")
+            try:
+                try:
+                    before = self._queue_snapshot()
+                except Exception:
+                    before = []
+                opened = self._open_context_menu(track, index, "queue")
+                if not opened.get("ok"):
+                    return ActionResult(
+                        False,
+                        str(
+                            opened.get("reason")
+                            or "Could not open that queue row's menu"
+                        ),
+                    )
+                try:
+                    picked = self._pick_menu_item(
+                        r"^(Remove from queue|Remove from this queue|Remove from your queue)$",
+                        missing="Spotify did not offer to remove that queue row",
+                    )
+                    if not picked.get("ok"):
+                        return ActionResult(
+                            False,
+                            str(
+                                picked.get("reason")
+                                or "Spotify did not offer to remove that queue row"
+                            ),
+                        )
+                finally:
+                    self._close_menu()
+
+                def removed() -> bool | None:
+                    try:
+                        rows = self._queue_snapshot()
+                    except Exception:
+                        return None
+                    if len(rows) < len(before):
+                        return True
+                    still_there = any(
+                        title == track.title
+                        and (not track.artist or artist == track.artist)
+                        for title, artist in rows
+                    )
+                    if before and not still_there:
+                        return True
+                    return None
+
+                if not self._wait_for(removed, 3.0, 0.2):
+                    return ActionResult(False, "Spotify did not remove that queue row")
+                return ActionResult(True, f"Removed {track.title} from the queue")
+            finally:
+                if opened_by_us:
+                    try:
+                        self.set_queue_open(False)
+                    except Exception:
+                        pass
+
+    def move_queue_row(
+        self, track: Track, index: int | None, delta: int
+    ) -> ActionResult:
+        if not delta:
+            return ActionResult(False, "That queue row is already in place")
+        with self._control_lock:
+            state = self.get_state()
+            if not state.logged_in:
+                return ActionResult(False, "Not logged in")
+            ok, opened_by_us = self._ensure_queue_open()
+            if not ok:
+                return ActionResult(False, "Could not open Spotify's queue panel")
+            try:
+                try:
+                    before = self._queue_snapshot()
+                except Exception:
+                    before = []
+                raw = self._eval(
+                    S.queue_move_row_js(track.title, track.artist, index, delta)
+                )
+                if not isinstance(raw, dict) or not raw.get("ok"):
+                    reason = raw.get("reason") if isinstance(raw, dict) else None
+                    return ActionResult(
+                        False, str(reason or "Could not move that queue row")
+                    )
+
+                def moved() -> list[tuple[str, str]] | None:
+                    try:
+                        after = self._queue_snapshot()
+                    except Exception:
+                        return None
+                    return after if after != before else None
+
+                after = self._wait_for(moved, 2.5, 0.2)
+                if not isinstance(after, list):
+                    return ActionResult(
+                        False,
+                        "Spotify did not reorder the queue (the Web Player did not accept the drag)",
+                    )
+                direction = "up" if delta < 0 else "down"
+                return ActionResult(
+                    True, f"Moved {track.title} {direction} in the queue"
+                )
+            finally:
+                if opened_by_us:
+                    try:
+                        self.set_queue_open(False)
+                    except Exception:
+                        pass
+
     @staticmethod
     def _friendly_reason(reason: str | None, action: str) -> str:
         if not reason or reason == "Control is disabled":

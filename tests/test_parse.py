@@ -223,3 +223,21 @@ def test_parse_state_defaults_for_unknown_modes_and_missing_texts() -> None:
     assert state.liked is False
     assert state.ad_playing is False
     assert state.playback_error == ""
+
+
+def test_parse_queue_preserves_href_and_infers_kind() -> None:
+    opened, rows = parse_queue(
+        {
+            "pressed": True,
+            "rows": [
+                {"title": "Veridis Quo", "artist": "Daft Punk", "href": "/track/abc"},
+                {"title": "Episode One", "artist": "Podcast", "href": "/episode/xyz"},
+            ],
+        }
+    )
+    assert opened is True
+    assert rows[0].href == "/track/abc"
+    assert rows[0].kind == "song"
+    assert rows[1].href == "/episode/xyz"
+    assert rows[1].kind == "episode"
+    assert rows[1].kind_label == "Episode"

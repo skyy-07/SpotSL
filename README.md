@@ -34,7 +34,13 @@ On macOS, if `~/.local/bin` isn't on your `PATH`, add `export PATH="$HOME/.local
 
 - **Search**: press `/`, type a song, artist, playlist, album or show, press `Enter`. Results appear in the middle panel.
 - **Play / open**: `Enter` on a song/episode plays it; on an artist, playlist, album or show it opens the track list. Playlists and Liked Songs from **Your Library** in the sidebar open the same way.
-- **Queue**: press `u` to mirror Spotify's Queue side panel. spot opens Spotify's own queue while its panel is visible and closes it again when hidden (if spot opened it).
+- **Queue**: press `u` to mirror Spotify's Queue side panel. spot opens Spotify's own queue while its panel is visible and closes it again when hidden (if spot opened it). With the queue focused, `Ctrl+↑`/`Ctrl+↓` (or `Shift+↑`/`Shift+↓`) reorders the highlighted row, and `d`/`Del` removes it. Reordering uses Spotify's own drag-and-drop on the queue panel and is validated; if the Web Player ignores the drag, spot says so in the status line instead of pretending it worked.
+- **Search result tabs**: after a search, `1`–`6` switch between All / Songs / Albums / Artists / Playlists / Episodes, and `t` cycles through them without re-running the search. The active tab and match count are shown under the view title.
+- **Quick filter**: press `f` with a list focused (search results, playlist/album tracks, Your Library or queue) to narrow it live by title/artist. The underlying list is untouched; `Esc` clears the filter and restores the previous highlight/scroll where possible.
+- **Jump to now playing**: press `p` in results or the queue to highlight the current track's row, or get a status message when it is not in the open list.
+- **Context actions**: press `a` on a highlighted row to open a small action menu. Song rows offer **Play next**, **Add to queue**, **Add to playlist…** (pick from playlists in Your Library), **Go to album**, **Go to artist**, **Copy Spotify link** and **Add to / remove from Liked Songs**; queue rows also offer move up/down and remove. Non-song rows only offer Open / Copy link, and library rows offer Open / Refresh. These actions use Spotify's own row context menus, so if a row or Spotify build does not offer an item, spot reports it in the status line. `Esc` or `q` cancels without side effects and returns focus to the list. Clipboard copy uses `pbcopy` on macOS and `clip.exe` / PowerShell / `wl-copy` / `xclip` / `xsel` on Linux & WSL, degrading to a status-line warning if no clipboard tool is installed.
+- **Playlist browsing**: playlists, albums, artists and Liked Songs in **Your Library** open read-only in the middle panel; `F5` refreshes the sidebar from Spotify. Writes that require the Spotify Web API / Premium are intentionally not offered.
+- **Vim-style navigation**: while a list is focused (and never while typing in the search box), `j`/`k` move down/up, `g`/`G` jump to the first/last row, `Ctrl+D`/`Ctrl+U` move half a page, and `PgUp`/`PgDn`/`Home`/`End` work as expected.
 - **Help**: press `?` for the shortcut list. `q` quits (while the search box is focused, `q` types a letter instead).
 
 | Key | Action |
@@ -44,6 +50,16 @@ On macOS, if `~/.local/bin` isn't on your `PATH`, add `export PATH="$HOME/.local
 | `/` | Focus the search box |
 | `Enter` | Play highlighted track, or open playlist/artist/album |
 | `↑` / `↓` | Move through the highlighted list |
+| `j` / `k` | Vim-style down / up in the focused list |
+| `g` / `G` | Jump to first / last row (`Home` / `End` also work) |
+| `Ctrl+D` / `Ctrl+U` | Half-page down / up (`PgDn` / `PgUp` also work) |
+| `f` | Quick-filter the focused list (`Esc` clears) |
+| `1`–`6` / `t` | Search result type tabs: All/Songs/Albums/Artists/Playlists/Episodes |
+| `p` | Jump to the now-playing row in the open list |
+| `a` | Context actions for the highlighted row |
+| `d` / `Del` | Remove the highlighted queue row (queue focused) |
+| `Ctrl+↑`/`Ctrl+↓` or `Shift+↑`/`Shift+↓` | Reorder the highlighted queue row |
+| `F5` | Refresh Your Library from Spotify |
 | `←` / `→` | Seek back / forward 5 seconds |
 | `l` | Like / unlike the current track |
 | `s` | Toggle shuffle (off → on → smart) |
@@ -53,7 +69,7 @@ On macOS, if `~/.local/bin` isn't on your `PATH`, add `export PATH="$HOME/.local
 | `m` | Mute / unmute |
 | `Tab` | Cycle focus between search, results, library and queue |
 | `Ctrl+R` | Refresh the Spotify Web Player (recover from DOM desync) |
-| `Esc` | Leave the search box, close the queue, or close help |
+| `Esc` | Leave the search box, clear a filter, close the queue, or close help |
 | `?` | Shortcut help |
 | `q` | Quit |
 
