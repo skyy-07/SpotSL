@@ -75,6 +75,7 @@ Every action result, including unavailable controls and errors, is shown in the 
 - **Background keepalive**: spot periodically pings the Spotify tab over CDP and asks Chromium to keep emulating focus, so auto-advance does not stall when the Brave window is in the background. Disable with `SPOT_KEEPALIVE=0`.
 - **Playback-error recovery**: if Spotify shows "Can't play this right now" (or a similar alert), spot displays a warning banner and tries the next track once or twice before asking you to refresh.
 - **Refresh Web Player**: `Ctrl+R` reloads the Spotify tab and refreshes state and Your Library, handy when Spotify's SPA gets out of sync.
+- **Ad-break awareness (Free tier)**: spot detects Spotify's ad companion card, an "Advertisement" tab title, or `PlayerAPI` reporting an ad item, shows an `Ad playing` indicator, and disables skip/seek/like until the break ends. It never blocks, skips or suppresses ads.
 
 ## Project layout
 

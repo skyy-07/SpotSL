@@ -1273,6 +1273,55 @@ async def test_refresh_player_failure_is_reported() -> None:
         assert app._status_kind == "warn"
 
 
+# ---------------------------------------------------------------------------
+# Ad-break awareness
+# ---------------------------------------------------------------------------
+
+
+async def test_ad_break_shows_indicator_and_suppresses_skip_seek_like() -> None:
+    service = FakeService()
+    service.state.ad_playing = True
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        assert "Ad playing" in widget_text(app.query_one("#np-flags", Static))
+        assert app.query_one("#btn-next", Static).has_class("-disabled")
+        assert app.query_one("#btn-prev", Static).has_class("-disabled")
+        assert app.query_one("#btn-like", Static).has_class("-disabled")
+        for key in ("n", "b", "l", "left", "right"):
+            await pilot.press(key)
+            await pilot.pause()
+            status = widget_text(app.query_one("#status", Static))
+            assert "Ad is playing" in status
+            assert app._status_kind == "warn"
+        methods = service.methods()
+        for forbidden in ("next_track", "previous_track", "toggle_like", "seek_by", "seek_ratio"):
+            assert forbidden not in methods
+        # The now-playing modal also labels the ad break.
+        await pilot.press("c")
+        await pilot.pause()
+        assert "Ad playing" in widget_text(app.screen.query_one("#np-status-large", Static))
+        await pilot.press("escape")
+        await pilot.pause()
+
+
+async def test_ad_indicator_clears_when_playback_resumes() -> None:
+    service = FakeService()
+    service.state.ad_playing = False
+    app = SpotApp(service, poll_interval=0.05)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+        assert "Ad playing" not in widget_text(app.query_one("#np-flags", Static))
+        service.state.ad_playing = True
+        await wait_until(lambda: "Ad playing" in widget_text(app.query_one("#np-flags", Static)))
+        service.state.ad_playing = False
+        await wait_until(lambda: "Ad playing" not in widget_text(app.query_one("#np-flags", Static)))
+        await pilot.pause()
+        assert not app.query_one("#btn-next", Static).has_class("-disabled")
+
+
 async def test_like_badge_gets_pill_style_when_liked() -> None:
     service = FakeService()
     app = SpotApp(service, poll_interval=3600.0)

@@ -66,6 +66,7 @@ class PlayerState:
     repeat_label: str = ""
     repeat_available: bool = False
     queue_open: bool = False
+    ad_playing: bool = False
     error: str = ""
     playback_error: str = ""
 

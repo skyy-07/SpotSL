@@ -167,6 +167,35 @@ STATE_JS = r"""
     if (match) { playbackError = clean(match[1] || match[0]); break; }
   }
 
+  // Read-only ad-break detection for Spotify Free desktop ads.  Signals are
+  // intentionally layered because Spotify has changed ad markup over time:
+  // the ad companion card, the tab title, and the page's PlayerAPI item type.
+  // spot never blocks, skips or suppresses ads; it only labels the break and
+  // avoids sending actions that Spotify would silently refuse.
+  let adPlaying = false;
+  const adCard = q('[data-testid="ad-companion-card"]');
+  if (adCard) {
+    const style = getComputedStyle(adCard);
+    const r = adCard.getBoundingClientRect();
+    if (style.display !== 'none' && style.visibility !== 'hidden' && r.width > 2 && r.height > 2) {
+      adPlaying = true;
+    }
+  }
+  if (!adPlaying && /^(advertisement|ad)\b/i.test(out.docTitle || '')) adPlaying = true;
+  if (!adPlaying) {
+    try {
+      const api = window.PlayerAPI;
+      const pstate = api && typeof api.getState === 'function' ? api.getState() : null;
+      const item = pstate && (pstate.item || pstate.track);
+      const context = pstate && pstate.context;
+      if ((item && item.type === 'ad') || (context && context.type === 'ad')) {
+        adPlaying = true;
+      }
+    } catch (err) {
+      // PlayerAPI is not guaranteed to exist across Web Player builds.
+    }
+  }
+
   const path = out.path || '/';
   let pageKind = 'other';
   if (/^\/search(?:\/|$)/.test(path)) pageKind = 'search';
@@ -199,6 +228,7 @@ STATE_JS = r"""
     repeatMode,
     repeatAvailable,
     queueOpen: queuePressed,
+    adPlaying,
     playbackError,
     pageKind,
   });

@@ -121,6 +121,7 @@ def _raw_state(**overrides):
         "repeatMode": "one",
         "repeatAvailable": True,
         "queueOpen": True,
+        "adPlaying": True,
         "playbackError": "Can't play this right now",
         "pageKind": "collection",
     }
@@ -151,6 +152,7 @@ def test_parse_state_logged_in() -> None:
     assert state.repeat_mode == "one"
     assert state.repeat_available is True
     assert state.queue_open is True
+    assert state.ad_playing is True
     assert state.playback_error == "Can't play this right now"
     assert state.page_kind == "collection"
     assert state.has_track is True
@@ -206,6 +208,7 @@ def test_parse_state_defaults_for_unknown_modes_and_missing_texts() -> None:
             shuffleMode="weird",
             repeatMode="weird",
             liked=False,
+            adPlaying=False,
             playbackError="",
         )
     )
@@ -218,4 +221,5 @@ def test_parse_state_defaults_for_unknown_modes_and_missing_texts() -> None:
     assert state.shuffle_mode == "off"
     assert state.repeat_mode == "off"
     assert state.liked is False
+    assert state.ad_playing is False
     assert state.playback_error == ""

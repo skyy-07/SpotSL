@@ -86,6 +86,7 @@ HELP_ITEMS = [
     ("↑ / ↓", "Move through the highlighted list"),
     ("← / →", "Seek back / forward 5 seconds"),
     ("l", "Like / unlike the current track"),
+    ("", "During a Free-tier ad break skip/seek/like are disabled"),
     ("s", "Toggle shuffle (normal / smart)"),
     ("r", "Cycle repeat (off → all → one)"),
     ("u", "Show / hide the queue panel"),
@@ -296,6 +297,9 @@ class NowPlayingScreen(ModalScreen[None]):
             elif not state.has_track:
                 status = "Nothing playing yet - press / to search in the main view."
                 status_style = MUTED
+            elif state.ad_playing:
+                status = "Ad playing  ·  skip, seek and like are paused during the break"
+                status_style = WARN
             else:
                 play_state = "▶ Playing" if state.playing else "⏸ Paused"
                 status = f"{play_state}  ·  {state.position_text} / {state.duration_text}"
@@ -1105,7 +1109,8 @@ class SpotApp(App[None]):
         play_btn.set_class(not state.play_pause_available, "-disabled")
         self.query_one("#btn-like", Static).set_class(state.liked, "-active")
         self.query_one("#btn-like", Static).set_class(
-            not state.like_available or not state.has_track, "-disabled"
+            not state.like_available or not state.has_track or state.ad_playing,
+            "-disabled",
         )
         shuffle_btn = self.query_one("#btn-shuffle", Static)
         shuffle_btn.set_class(state.shuffle_on, "-active")
@@ -1118,8 +1123,8 @@ class SpotApp(App[None]):
         mute_btn.set_class(state.muted, "-active")
         mute_btn.set_class(not state.volume_available, "-disabled")
         for wid, disabled in (
-            ("#btn-prev", not state.has_track),
-            ("#btn-next", not state.has_track),
+            ("#btn-prev", not state.has_track or state.ad_playing),
+            ("#btn-next", not state.has_track or state.ad_playing),
             ("#btn-vol-down", not state.volume_available),
             ("#btn-vol-up", not state.volume_available),
         ):
@@ -1134,8 +1139,12 @@ class SpotApp(App[None]):
 
         # Flags chips ------------------------------------------------------------
         flags = Text()
+        if state.ad_playing:
+            flags.append("Ad playing", style=f"bold {WARN}")
         if state.has_track:
             if state.liked:
+                if flags.plain:
+                    flags.append("  ·  ", style=DIM)
                 flags.append("Liked", style=GREEN_BRIGHT)
             shuffle_label = {
                 "off": "Shuffle off",
@@ -2061,8 +2070,19 @@ class SpotApp(App[None]):
             return
         self._run_action("Play/pause", self.service.play_pause)
 
+    def _ad_blocked(self) -> bool:
+        if self.state.ad_playing:
+            self._set_status(
+                "Ad is playing — skipping, seeking and liking are disabled during the ad break.",
+                "warn",
+            )
+            return True
+        return False
+
     def action_next_track(self) -> None:
         if not self._logged_in():
+            return
+        if self._ad_blocked():
             return
         if not self.state.has_track:
             self._set_status("Next track is not available right now.", "warn")
@@ -2071,6 +2091,8 @@ class SpotApp(App[None]):
 
     def action_previous_track(self) -> None:
         if not self._logged_in():
+            return
+        if self._ad_blocked():
             return
         if not self.state.has_track:
             self._set_status("Previous track is not available right now.", "warn")
@@ -2086,6 +2108,8 @@ class SpotApp(App[None]):
     def _seek_by(self, seconds: float) -> None:
         if not self._logged_in():
             return
+        if self._ad_blocked():
+            return
         if not self.state.seekable or self.state.duration_ms <= 0:
             self._set_status("Seeking is not available right now.", "warn")
             return
@@ -2094,6 +2118,8 @@ class SpotApp(App[None]):
     def _seek_ratio(self, ratio: float) -> None:
         if not self._logged_in():
             return
+        if self._ad_blocked():
+            return
         if not self.state.seekable or self.state.duration_ms <= 0:
             self._set_status("Seeking is not available right now.", "warn")
             return
@@ -2101,6 +2127,8 @@ class SpotApp(App[None]):
 
     def action_like(self) -> None:
         if not self._logged_in():
+            return
+        if self._ad_blocked():
             return
         if not self.state.has_track:
             self._set_status("Like is not available: nothing is playing.", "warn")
