@@ -109,6 +109,12 @@ def test_corrupt_and_wrong_shape_files_are_tolerated(tmp_path: Path) -> None:
     assert loaded.queue_visible is None
     assert loaded.cover_protocol == ""
     assert loaded.lyrics_auto_scroll is True
+    assert loaded.search_type == "all"
+
+    # search_type round-trips valid tabs and rejects invalid values.
+    state = SessionState(search_type="songs")
+    assert session_from_dict(state.to_dict()).search_type == "songs"
+    assert session_from_dict({"search_type": "invalid"}).search_type == "all"
     # Missing file and directory paths never raise.
     assert load_session(tmp_path / "missing.json") == SessionState()
     assert load_session(tmp_path) == SessionState()

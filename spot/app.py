@@ -837,6 +837,7 @@ class LyricsScreen(ModalScreen[None]):
     ) -> None:
         super().__init__(**kwargs)
         self.auto_scroll = auto_scroll
+        self._manual_scroll = False
         self.state = state
         self._track_key: tuple[str, str] = ("", "")
         self._lyrics: LyricsResult | None = None
@@ -858,21 +859,31 @@ class LyricsScreen(ModalScreen[None]):
             yield Static(self._hint_text(), id="lyrics-hint")
 
     def _hint_text(self) -> str:
-        state = "on" if self.auto_scroll else "off"
+        if self._manual_scroll:
+            state = "paused"
+        else:
+            state = "on" if self.auto_scroll else "off"
         return (
             f"↑/↓ scroll · a autoscroll: {state} · space play/pause · "
             "n/b skip · ←/→ seek · y or Esc close"
         )
 
-    def on_mount(self) -> None:
-        self.apply_state(self.state)
-
-    def action_toggle_autoscroll(self) -> None:
-        self.auto_scroll = not self.auto_scroll
+    def _update_hint(self) -> None:
         try:
             self.query_one("#lyrics-hint", Static).update(self._hint_text())
         except Exception:
             pass
+
+    def on_mount(self) -> None:
+        self.apply_state(self.state)
+
+    def action_toggle_autoscroll(self) -> None:
+        if self._manual_scroll:
+            self._manual_scroll = False
+            self.auto_scroll = True
+        else:
+            self.auto_scroll = not self.auto_scroll
+        self._update_hint()
         handler = getattr(self.app, "_set_lyrics_auto_scroll", None)
         if callable(handler):
             handler(self.auto_scroll)
@@ -907,13 +918,20 @@ class LyricsScreen(ModalScreen[None]):
     def action_seek_forward(self) -> None:
         self._delegate("seek_forward")
 
+    def _pause_autoscroll(self) -> None:
+        if self.auto_scroll and not self._manual_scroll:
+            self._manual_scroll = True
+            self._update_hint()
+
     def action_scroll_up(self) -> None:
+        self._pause_autoscroll()
         try:
             self.query_one("#lyrics-scroll", VerticalScroll).scroll_relative(y=-3, animate=False)
         except Exception:
             pass
 
     def action_scroll_down(self) -> None:
+        self._pause_autoscroll()
         try:
             self.query_one("#lyrics-scroll", VerticalScroll).scroll_relative(y=3, animate=False)
         except Exception:
@@ -952,7 +970,7 @@ class LyricsScreen(ModalScreen[None]):
         self._active_index = idx
         self._style_line(prev)
         self._style_line(idx)
-        if self.auto_scroll and 0 <= idx < len(self._line_widgets):
+        if self.auto_scroll and not self._manual_scroll and 0 <= idx < len(self._line_widgets):
             try:
                 self._line_widgets[idx].scroll_visible(animate=False, top=False)
             except Exception:
@@ -1079,6 +1097,8 @@ class SpotApp(App[None]):
         Binding("question_mark", "help", "Help", show=True, id="help"),
         Binding("colon", "command_palette", "Commands", show=False, id="command_palette"),
         Binding("ctrl+r", "refresh_player", "Refresh", show=False, id="refresh_player"),
+        Binding("ctrl+b", "toggle_sidebar", "Sidebar", show=False),
+        Binding("x", "dismiss_playback_banner", "Dismiss error", show=False),
         Binding("f5", "refresh_library", "Refresh library", show=False),
         Binding("f", "quick_filter", "Filter", show=False, id="quick_filter"),
         Binding("p", "jump_now_playing", "Now playing", show=False),
@@ -1802,14 +1822,38 @@ class SpotApp(App[None]):
         except Exception:
             pass
 
+    def action_dismiss_playback_banner(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        error = self.state.playback_error.strip()
+        if error:
+            self._playback_error_dismissed = error
+        self._set_playback_banner(None)
+
+    def action_toggle_sidebar(self) -> None:
+        try:
+            panel = self.query_one("#sidebar")
+        except Exception:
+            return
+        panel.display = not panel.display
+        self.sidebar_visible = panel.display
+        self._set_status(
+            "Library sidebar shown." if panel.display else "Library sidebar hidden.",
+            "info",
+        )
+
     def _handle_playback_error(self, state: PlayerState) -> None:
         error = state.playback_error.strip()
         if not error:
             self._set_playback_banner(None)
+            self._playback_error_dismissed = ""
             self._playback_error_key = ("", "", "")
             self._playback_error_retries = 0
             return
-        self._set_playback_banner(f"⚠ Spotify playback error: {error}")
+        if error != getattr(self, "_playback_error_dismissed", ""):
+            self._set_playback_banner(
+                f"⚠ Spotify playback error: {error}  ·  x dismiss · Ctrl+R refresh"
+            )
         if not state.logged_in or state.ad_playing:
             return
         # Cooldown prevents a lingering toast from skipping the next healthy track.
@@ -2398,6 +2442,10 @@ class SpotApp(App[None]):
             if not isinstance(view, ViewState):
                 view = ViewState(title="Search results", subtitle="", rows=[], source="search")
             self._show_view(view)
+            pending_type = getattr(self, "_pending_search_type", "")
+            self._pending_search_type = ""
+            if pending_type and pending_type != "all" and view.rows:
+                self._set_search_type(pending_type)
             if view.rows:
                 try:
                     self.query_one("#results", OptionList).focus()
@@ -2855,6 +2903,8 @@ class SpotApp(App[None]):
             return
         self.search_type = kind
         self._render_results()
+        if not self._restoring_session:
+            self._save_session()
         self._set_status(
             f"Search type: {labels[kind]} — showing {len(self.view_tracks)} of {len(self.view.rows)} results.",
             "info",
@@ -2956,6 +3006,7 @@ class SpotApp(App[None]):
                 actions.append(("go_album", "Go to album"))
                 actions.append(("go_artist", "Go to artist"))
             actions.append(("copy_link", "Copy Spotify link"))
+            actions.append(("copy_title", "Copy Artist — Title"))
             if source == "queue":
                 actions.append(("queue_move_up", "Move up in queue"))
                 actions.append(("queue_move_down", "Move down in queue"))
@@ -2965,6 +3016,7 @@ class SpotApp(App[None]):
         else:
             actions.append(("open", "Open"))
             actions.append(("copy_link", "Copy Spotify link"))
+            actions.append(("copy_title", "Copy Artist — Title"))
         return actions
 
     def action_context_menu(self) -> None:
@@ -3040,6 +3092,10 @@ class SpotApp(App[None]):
             return
         if action == "copy_link":
             self._copy_track_link(track)
+            return
+        if action == "copy_title":
+            label = f"{track.artist} — {track.title}" if track.artist else track.title
+            self._copy_plain_text(label, "Copied track title.")
             return
         if action == "open":
             if track.href:
@@ -3137,6 +3193,19 @@ class SpotApp(App[None]):
             )
 
         self.push_screen(screen, callback=on_choice)
+
+    def _copy_plain_text(self, value: str, ok_message: str) -> None:
+        async def worker() -> None:
+            try:
+                ok, detail = await asyncio.to_thread(copy_text, value)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._set_status(f"Could not copy: {exc}", "error")
+                return
+            self._set_status(ok_message if ok else detail, "ok" if ok else "warn")
+
+        self._spawn(worker())
 
     def _copy_track_link(self, track: Track) -> None:
         href = track.href
@@ -3687,6 +3756,7 @@ class SpotApp(App[None]):
             queue_visible=queue_visible,
             cover_protocol=self._cover_protocol_pref,
             lyrics_auto_scroll=self._lyrics_auto_scroll,
+            search_type=self.search_type,
         )
 
     def _save_session(self) -> None:
@@ -3790,6 +3860,7 @@ class SpotApp(App[None]):
                             self.query_one("#search", Input).value = query
                         except Exception:
                             pass
+                        self._pending_search_type = session.search_type
                         self._submit_search(query, record=False)
                         view_inflight = True
                 elif kind == "library" and view.get("title"):

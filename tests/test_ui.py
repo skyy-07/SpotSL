@@ -3039,3 +3039,55 @@ async def test_sleep_track_refuses_to_arm_when_idle() -> None:
         assert app._sleep_mode is None
         assert "Nothing is playing" in widget_text(app.query_one("#status", Static))
 
+
+async def test_section11_banner_dismiss_sidebar_toggle_lyrics_override_and_copy_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import spot.app as app_module
+
+    copied: list[str] = []
+    monkeypatch.setattr(app_module, "copy_text", lambda text: (copied.append(text) or True, "ok"))
+
+    service = FakeService()
+    service.state.playback_error = "Can't play this right now"
+    app = SpotApp(service, poll_interval=3600.0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.await_actions()
+        await pilot.pause()
+
+        # Actionable playback banner shows dismiss hint and clears on x.
+        banner = app.query_one("#playback-banner", Static)
+        assert banner.display is True
+        assert "x dismiss" in widget_text(banner)
+        await pilot.press("x")
+        await pilot.pause()
+        assert banner.display is False
+
+        # Ctrl+B collapses and restores the library sidebar.
+        sidebar = app.query_one("#sidebar")
+        assert sidebar.display is True
+        await pilot.press("ctrl+b")
+        await pilot.pause()
+        assert sidebar.display is False
+        await pilot.press("ctrl+b")
+        await pilot.pause()
+        assert sidebar.display is True
+
+        # Copy Artist — Title row action uses clipboard helper.
+        track = Track(title="Veridis Quo", artist="Daft Punk", kind="song")
+        app._on_track_action("copy_title", track, 0, "results")
+        await app.await_actions()
+        assert copied == [f"{track.artist} — {track.title}"]
+
+        # Lyrics manual scroll pauses auto-scroll; pressing 'a' resumes it.
+        lyrics = app_module.LyricsScreen(service.state, auto_scroll=True)
+        await app.push_screen(lyrics)
+        await pilot.pause()
+        assert lyrics._manual_scroll is False
+        lyrics.action_scroll_down()
+        assert lyrics._manual_scroll is True
+        assert "autoscroll: paused" in lyrics._hint_text()
+        lyrics.action_toggle_autoscroll()
+        assert lyrics._manual_scroll is False
+        assert lyrics.auto_scroll is True
+

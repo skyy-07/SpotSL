@@ -58,6 +58,9 @@ def session_path(
     return session_dir(env=environ, platform=platform, home=home) / "session.json"
 
 
+_ALLOWED_SEARCH_TYPES = ("all", "songs", "albums", "artists", "playlists", "episodes")
+
+
 @dataclass
 class SessionState:
     last_query: str = ""
@@ -67,6 +70,7 @@ class SessionState:
     queue_visible: bool | None = None
     cover_protocol: str = ""
     lyrics_auto_scroll: bool = True
+    search_type: str = "all"
 
     def is_empty(self) -> bool:
         return not (
@@ -77,6 +81,7 @@ class SessionState:
             or self.queue_visible is not None
             or self.cover_protocol
             or self.lyrics_auto_scroll is False
+            or self.search_type != "all"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -89,6 +94,7 @@ class SessionState:
             "queue_visible": self.queue_visible,
             "cover_protocol": self.cover_protocol,
             "lyrics_auto_scroll": self.lyrics_auto_scroll,
+            "search_type": self.search_type,
         }
         return data
 
@@ -155,6 +161,12 @@ def session_from_dict(raw: Any) -> SessionState:
     )
     auto_raw = raw.get("lyrics_auto_scroll")
     lyrics_auto_scroll = auto_raw if isinstance(auto_raw, bool) else True
+    type_raw = raw.get("search_type")
+    search_type = (
+        type_raw.strip().lower()
+        if isinstance(type_raw, str) and type_raw.strip().lower() in _ALLOWED_SEARCH_TYPES
+        else "all"
+    )
     return SessionState(
         last_query=_short_text(raw.get("last_query")),
         search_history=_parse_history(raw.get("search_history")),
@@ -163,6 +175,7 @@ def session_from_dict(raw: Any) -> SessionState:
         queue_visible=queue_visible,
         cover_protocol=cover_protocol,
         lyrics_auto_scroll=lyrics_auto_scroll,
+        search_type=search_type,
     )
 
 
